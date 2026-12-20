@@ -1,11 +1,27 @@
 import os
 import json
+import hashlib
 import chardet
 import numpy as np
 import pandas as pd
 import scipy.optimize as sco
 import plotly.graph_objects as go
 import streamlit as st
+from market_data import (
+    DEFAULT_TEJ_ASSETS,
+    compute_annualized_returns,
+    default_tej_dates,
+    fetch_tej_prices,
+    load_excel_prices,
+    load_prices_csv,
+    save_prices_csv,
+)
+from portfolio_logic import (
+    calculate_rebalance_plan,
+    estimate_rebalance_impact,
+    optimize_portfolio_with_returns,
+    risk_aversion_from_score,
+)
 
 # =========================================================
 # 1. 網頁全域風格設定 (FinTech 深色科技質感)
@@ -76,104 +92,83 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 TRADING_DAYS = 252
+MODEL_VERSION = "1.2.0"
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_tej_prices(_api_key, api_cache_id, start_date, end_date, asset_codes):
+    return fetch_tej_prices(
+        _api_key,
+        start_date,
+        end_date,
+        asset_codes=dict(asset_codes),
+    )
+
 
 def load_and_compute_mpt():
-    global DATA_SOURCE_FILE
+    global DATA_SOURCE_FILE, DATA_SOURCE_LABEL, DATA_SOURCE_WARNING
     import glob
 
     candidates = sorted(glob.glob("*理財機器人投資組合*.xlsx"))
     if not candidates:
         candidates = sorted(glob.glob("*.xlsx"))
     if not candidates:
-        raise FileNotFoundError("找不到資產 Excel 檔案。")
+        raise FileNotFoundError("找不到必要的 Excel 利率/備援資料檔案。")
 
     file_path = candidates[0]
-    excel = pd.ExcelFile(file_path, engine="openpyxl")
-    price_series = {}
-
-    for sheet_name in excel.sheet_names:
-        # 利率不是股票資料工作表，略過
-        if sheet_name == "利率":
-            continue
-
-        sheet = pd.read_excel(file_path, sheet_name=sheet_name, engine="openpyxl")
-        if sheet.empty:
-            continue
-
-        date_col = "年月日" if "年月日" in sheet.columns else sheet.columns[0]
-
-        date_text = (
-            sheet[date_col].astype(str)
-            .str.replace(r"\.0$", "", regex=True)
-            .str.strip()
+    api_key = os.getenv("TEJ_API_KEY", "").strip()
+    start_date, end_date = default_tej_dates()
+    try:
+        if not api_key:
+            raise ValueError("未設定 TEJ_API_KEY，改用 Excel 範例資料。")
+        configured_codes = os.getenv("TEJ_ASSET_CODES", "").strip()
+        asset_codes = DEFAULT_TEJ_ASSETS
+        if configured_codes:
+            parsed_codes = {}
+            for item in configured_codes.split(","):
+                name, separator, code = item.partition(":")
+                if not separator or not name.strip() or not code.strip():
+                    raise ValueError("TEJ_ASSET_CODES 格式應為「資產名稱:代碼,...」。")
+                parsed_codes[name.strip()] = code.strip()
+            asset_codes = parsed_codes
+        api_prices = cached_tej_prices(
+            api_key,
+            hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+            start_date,
+            end_date,
+            tuple(asset_codes.items()),
         )
-        dates = pd.to_datetime(date_text, format="%Y%m%d", errors="coerce")
-        if dates.isna().all():
-            dates = pd.to_datetime(sheet[date_col], errors="coerce")
-
-        # 優先使用還原／調整收盤價；沒有的話使用一般收盤價
-        def close_column_priority(column):
-            name = str(column).lower().replace(" ", "").replace("_", "")
-            if "還原收盤" in name or "調整收盤" in name or "adjustedclose" in name or "adjclose" in name:
-                return 0
-            if "收盤價" in name or name == "收盤" or "close" in name:
-                return 1
-            return 2
-
-        close_columns = [
-            column for column in sheet.columns
-            if close_column_priority(column) < 2
-        ]
-        if not close_columns:
-            # 例如工作表不是股票價格表時，略過
-            continue
-
-        close_col = sorted(close_columns, key=close_column_priority)[0]
-        close = pd.to_numeric(sheet[close_col], errors="coerce")
-
-        stock_prices = pd.DataFrame({
-            "date": dates,
-            "price": close,
-        })
-        stock_prices = stock_prices.dropna(subset=["date", "price"])
-        stock_prices = stock_prices[stock_prices["price"] > 0]
-        stock_prices = stock_prices.drop_duplicates("date", keep="last")
-        stock_prices = stock_prices.set_index("date").sort_index()
-
-        if not stock_prices.empty:
-            # 使用工作表名稱作為股票名稱
-            price_series[sheet_name] = stock_prices["price"]
-
-    if not price_series:
-        raise ValueError(
-            "找不到股票收盤價欄位。請確認每個股票工作表有「年月日」及「收盤價」欄。"
+        DATA_SOURCE_LABEL = "TEJ API"
+        DATA_SOURCE_WARNING = ""
+        try:
+            cache_path = save_prices_csv(
+                api_prices,
+                os.getenv("TEJ_CACHE_CSV", "data/tej_prices_cache.csv"),
+                asset_codes=asset_codes,
+            )
+            api_prices = load_prices_csv(cache_path)
+            DATA_SOURCE_LABEL += f"（CSV：{cache_path}）"
+        except (OSError, ValueError) as exc:
+            DATA_SOURCE_WARNING = (
+                f"TEJ API 資料已讀取，但 CSV 快取無法儲存或重新讀取："
+                f"{type(exc).__name__}: {exc}"
+            )
+    except Exception as exc:
+        api_prices = load_excel_prices(file_path)
+        DATA_SOURCE_LABEL = f"Excel 備援（{os.path.basename(file_path)}）"
+        reason = str(exc).replace(api_key, "[已隱藏]") if api_key else str(exc)
+        DATA_SOURCE_WARNING = (
+            f"TEJ API 無法使用，已回退原有 Excel。原因：{type(exc).__name__}: {reason}"
         )
-
-    # 合併各股票收盤價；欄名為股票工作表名稱
-    prices = pd.concat(price_series, axis=1).sort_index()
-    prices.columns = list(price_series.keys())
-
-    # 由收盤價計算每日報酬率；只保留所有股票都有資料的日期
-    returns_df = (
-        prices.pct_change(fill_method=None)
-        .replace([np.inf, -np.inf], np.nan)
-        .dropna(axis=0, how="any")
-    )
-
-    if returns_df.empty or len(returns_df) < 2:
-        raise ValueError("有效的多股票收盤價資料不足，無法計算報酬率與共變異數。")
-
-    if not np.isfinite(returns_df.to_numpy()).all():
-        raise ValueError("股票報酬資料含有無效數值，請檢查 Excel 收盤價。")
 
     DATA_SOURCE_FILE = file_path
-    assets = returns_df.columns.tolist()
-    mean_returns = returns_df.mean().to_numpy() * TRADING_DAYS
-    cov_matrix = returns_df.cov().to_numpy() * TRADING_DAYS
-
+    assets, mean_returns, cov_matrix, returns_df = compute_annualized_returns(api_prices)
+    if not np.isfinite(returns_df.to_numpy()).all():
+        raise ValueError("股票報酬資料含有無效數值，請檢查資料來源。")
     return assets, mean_returns, cov_matrix, returns_df
 
 DATA_SOURCE_FILE = None
+DATA_SOURCE_LABEL = None
+DATA_SOURCE_WARNING = ""
 ASSETS, MEAN_RETURNS, COV_MATRIX, RETURNS_DF = load_and_compute_mpt()
 NUM_ASSETS = len(ASSETS)
 
@@ -207,7 +202,7 @@ def load_market_inputs(return_dates):
             if not required.issubset(rate_df.columns):
                 raise ValueError(f"「利率」工作表缺少欄位：{required - set(rate_df.columns)}")
 
-            date_text = rate_df["年月日"].astype(str).str.replace(r"\\.0$", "", regex=True).str.strip()
+            date_text = rate_df["年月日"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
             rate_df["年月日"] = pd.to_datetime(date_text, format="%Y%m%d", errors="coerce")
             rate_df["無風險利率"] = pd.to_numeric(rate_df["無風險利率"], errors="coerce")
             rate_df["市場風險溢酬"] = pd.to_numeric(rate_df["市場風險溢酬"], errors="coerce")
@@ -243,7 +238,7 @@ except Exception as exc:
     st.error(f"無法載入無風險利率／市場風險溢酬：{exc}")
     st.stop()
 
-st.sidebar.caption(f"資產資料：{os.path.basename(DATA_SOURCE_FILE)}")
+st.sidebar.caption(f"資產資料來源：{DATA_SOURCE_LABEL}")
 st.sidebar.caption(f"利率資料：{os.path.basename(RATE_SOURCE_FILE)}")
 st.sidebar.caption(f"年化無風險利率：{RISK_FREE_RATE:.2%}｜年化市場風險溢酬：{MARKET_RISK_PREMIUM:.2%}")
 
@@ -263,7 +258,7 @@ def get_mvp():
     return res.x, r, vol
 
 # 最大夏普組合 (Tangency)
-def get_tangency(rf=0.015):
+def get_tangency(rf=RISK_FREE_RATE):
     bounds = tuple((0.0, 1.0) for _ in range(NUM_ASSETS))
     cons = ({'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0})
     init = np.ones(NUM_ASSETS) / NUM_ASSETS
@@ -373,45 +368,22 @@ def calculate_portfolio_sharpe(portfolio_return, portfolio_vol, risk_free_rate=R
     return (portfolio_return - risk_free_rate) / portfolio_vol
 
 # 根據問卷分數透過效用函數 (Utility Maximization) 動態求解
-def optimize_portfolio_for_user(risk_score_norm):
-    # A (風險趨避係數)：分數越低，A 越大（保守）；分數越高，A 越小（積極）
-    A = 18.0 - (risk_score_norm / 100.0) * (18.0 - 1.5)
-    def utility(w):
-        r, _ = port_perf(w, MEAN_RETURNS, COV_MATRIX)
-        var = np.dot(w.T, np.dot(COV_MATRIX, w))
-        return -(r - 0.5 * A * var)
-    bounds = tuple((0.0, 1.0) for _ in range(NUM_ASSETS))
-    cons = ({'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0})
-    init = np.ones(NUM_ASSETS) / NUM_ASSETS
-    res = sco.minimize(utility, init, method='SLSQP', bounds=bounds, constraints=cons)
-    r, vol = port_perf(res.x, MEAN_RETURNS, COV_MATRIX)
-    return res.x, r, vol
-def optimize_portfolio_with_returns(mean_returns, risk_score_norm, cov_matrix):
-    risk_aversion = 18.0 - (risk_score_norm / 100.0) * (18.0 - 1.5)
-
-    def utility(weights):
-        portfolio_return = np.dot(weights, mean_returns)
-        variance = np.dot(weights.T, np.dot(cov_matrix, weights))
-        return -(portfolio_return - 0.5 * risk_aversion * variance)
-
-    bounds = tuple((0.0, 1.0) for _ in range(len(mean_returns)))
-    constraints = ({"type": "eq", "fun": lambda weights: np.sum(weights) - 1.0},)
-    initial_weights = np.ones(len(mean_returns)) / len(mean_returns)
-
-    result = sco.minimize(
-        utility,
-        initial_weights,
-        method="SLSQP",
-        bounds=bounds,
-        constraints=constraints,
+def optimize_portfolio_for_user(
+    risk_score_norm,
+    max_asset_weight=0.35,
+    reference_weights=None,
+    turnover_budget=2.0,
+):
+    return optimize_portfolio_with_returns(
+        MEAN_RETURNS,
+        risk_score_norm,
+        COV_MATRIX,
+        max_asset_weight=max_asset_weight,
+        reference_weights=reference_weights,
+        turnover_budget=turnover_budget,
     )
-    if not result.success:
-        raise RuntimeError(f"投資組合最佳化失敗：{result.message}")
 
-    weights = result.x
-    portfolio_return = float(np.dot(weights, mean_returns))
-    portfolio_vol = float(np.sqrt(weights.T @ cov_matrix @ weights))
-    return weights, portfolio_return, portfolio_vol
+
 # ---------------------------------------------------------
 # [新增] 計算三種代表性基準投資人（保守 15分、穩健 50分、積極 85分）
 # ---------------------------------------------------------
@@ -565,6 +537,9 @@ if "selected_profile" not in st.session_state:
 # 標題區
 st.title("🤖 理財機器人：數位投資者輪廓 × MPT 資產配置系統")
 st.caption("結合 Investor Risk Profiling、行為財務學分析與現代投資組合理論（MPT）動態求解最適權重。")
+st.caption(f"市場價格資料來源：{DATA_SOURCE_LABEL}")
+if DATA_SOURCE_WARNING:
+    st.warning(DATA_SOURCE_WARNING)
 
 # =========================================================
 # 5. 問卷翻頁互動介面 (Wizard)
@@ -666,18 +641,153 @@ else:
     else:
         st.info("個人化評估結果：此分析依據您填寫的問卷答案計算。")
 
+    st.subheader("適合度與投資限制")
+    st.caption("問卷分數只是輸入之一；此原型將財務承受力、目標年限與當下風險狀態納入配置分數，並套用單一標的上限及換手率限制。")
+    profile_col1, profile_col2 = st.columns(2)
+    with profile_col1:
+        investment_goal = st.selectbox(
+            "投資目標",
+            ["退休", "教育基金", "購屋", "其他"],
+            key="investment_goal",
+        )
+        horizon_label = st.selectbox(
+            "預計使用資金時間",
+            ["1 年內", "1–3 年", "3–5 年", "5–10 年", "10 年以上"],
+            index=3,
+            key="investment_horizon",
+        )
+        horizon_score_cap = {
+            "1 年內": 20.0,
+            "1–3 年": 40.0,
+            "3–5 年": 60.0,
+            "5–10 年": 80.0,
+            "10 年以上": 100.0,
+        }[horizon_label]
+    with profile_col2:
+        current_stress_score = st.slider(
+            "目前承受市場波動的把握度",
+            min_value=0,
+            max_value=100,
+            value=100,
+            step=5,
+            help="這是自我回報的風險狀態，不是 LLM/NLP 情緒分析。",
+            key="current_stress_score",
+        )
+        total_capital = st.number_input(
+            "預計投入總金額 (TWD)",
+            min_value=1000,
+            max_value=100000000,
+            value=500000,
+            step=50000,
+            key="investment_capital",
+        )
+        monthly_expenses = st.number_input(
+            "每月必要支出 (TWD)",
+            min_value=0,
+            max_value=5000000,
+            value=30000,
+            step=5000,
+            key="monthly_expenses",
+        )
+        reserve_months = st.number_input(
+            "預留緊急現金月數",
+            min_value=0,
+            max_value=24,
+            value=6,
+            step=1,
+            key="reserve_months",
+        )
+
+    liquidity_reserve = float(monthly_expenses * reserve_months)
+    investable_capital = float(total_capital - liquidity_reserve)
+    st.info(
+        f"目標：{investment_goal}｜流動性預留：NT$ {liquidity_reserve:,.0f}｜"
+        f"可投資金額：NT$ {investable_capital:,.0f}"
+    )
+    if investable_capital <= 0:
+        st.error("投入金額須高於流動性預留，才能產生投資配置建議。")
+        st.stop()
+
+    default_current_weight = 100.0 / NUM_ASSETS
+    with st.expander("目前持有比例與交易限制", expanded=False):
+        st.caption("若是新投資組合，保留等權重預設即可。換手率採權重 L1 距離計算；本工具只產生建議，不會下單。")
+        current_weight_values = []
+        current_weight_columns = st.columns(3)
+        for index, asset in enumerate(ASSETS):
+            with current_weight_columns[index % 3]:
+                current_weight_values.append(
+                    st.number_input(
+                        f"{asset} 目前權重 (%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        value=default_current_weight,
+                        step=1.0,
+                        key=f"current_weight_{index}",
+                    )
+                )
+        current_weight_total = float(sum(current_weight_values))
+        if current_weight_total <= 0:
+            st.error("目前持有比例總和必須大於 0。")
+            st.stop()
+        current_weights = np.asarray(current_weight_values, dtype=float) / current_weight_total
+        st.caption(f"輸入權重總和 {current_weight_total:.1f}%；系統會正規化為 100%。")
+        issuer_cap = st.slider(
+            "單一標的權重上限 (%)",
+            min_value=int(np.ceil(100 / NUM_ASSETS)),
+            max_value=100,
+            value=max(int(np.ceil(100 / NUM_ASSETS)), min(35, 100)),
+            step=1,
+            key="issuer_cap",
+        ) / 100.0
+        turnover_budget = st.slider(
+            "最大換手率預算 (權重 L1 距離)",
+            min_value=0.0,
+            max_value=2.0,
+            value=0.8,
+            step=0.1,
+            key="turnover_budget",
+        )
+    minimum_turnover_for_cap = 2.0 * float(
+        np.maximum(current_weights - issuer_cap, 0.0).sum()
+    )
+    if turnover_budget + 1e-9 < minimum_turnover_for_cap:
+        st.error(
+            f"目前持倉與單一標的上限至少需要 {minimum_turnover_for_cap:.2f} "
+            "的權重 L1 換手率，請提高換手率預算或調高標的上限。"
+        )
+        st.stop()
+
+    effective_risk_score = min(
+        risk_norm, fin_norm, horizon_score_cap, float(current_stress_score)
+    )
+    risk_aversion = risk_aversion_from_score(effective_risk_score)
+    st.caption(
+        f"模型版本 {MODEL_VERSION}｜有效適合度分數 {effective_risk_score:.1f}/100 "
+        f"(意願、財務承受力、年限及當下狀態取較保守值)｜"
+        f"風險規避係數 A = {risk_aversion:.2f}"
+    )
+
     # 執行 MPT 數學最佳化
-    opt_weights, opt_r, opt_vol = optimize_portfolio_for_user(risk_norm)
-    mvp_w, mvp_r, mvp_vol = get_mvp()
-    tan_w, tan_r, tan_vol = get_tangency()
-    ef_vols, ef_rets = get_efficient_frontier()
+    try:
+        opt_weights, opt_r, opt_vol = optimize_portfolio_for_user(
+            effective_risk_score,
+            max_asset_weight=issuer_cap,
+            reference_weights=current_weights,
+            turnover_budget=turnover_budget,
+        )
+        mvp_w, mvp_r, mvp_vol = get_mvp()
+        tan_w, tan_r, tan_vol = get_tangency()
+        ef_vols, ef_rets = get_efficient_frontier()
+    except (RuntimeError, ValueError) as exc:
+        st.error(f"投資組合求解失敗，請檢查資產資料與限制條件：{exc}")
+        st.stop()
 
     # =====================================================
     # 作業四：Black-Litterman 個人化投資觀點設定
     # =====================================================
     st.markdown("---")
     st.header("🧭 作業四：Black–Litterman 個人化投資觀點")
-    st.caption("保留原有 20 題問卷與 MPT；使用者可調整投資觀點及信心水準，再由 BL 模型更新預期報酬。")
+    st.caption("投資人只需選擇看法與信心程度；系統會將教學用假設轉換為 Black–Litterman 觀點。")
 
     BL_TAU = 0.05
     st.caption(
@@ -686,42 +796,11 @@ else:
         "市場風險溢酬取每日欄位平均後乘以 252 年化。"    
     )
 
-    with st.expander("① 市場權重設定（Market Portfolio Weights）", expanded=True):
-        st.warning(
-            "市場權重仍以六項投資標的等權重作為代理（或由使用者自行輸入），不是台灣整體市場的真實市值權重。"
-            "無風險利率與市場風險溢酬則改由 Excel「利率」工作表讀取，並依日期與資產報酬資料對齊。"
-        )
-        market_weight_mode = st.radio(
-            "選擇市場權重來源",
-            ["等權重代理（預設）", "自行輸入市場權重"],
-            horizontal=True,
-            key="bl_market_weight_mode"
-        )
-
-        if market_weight_mode == "等權重代理（預設）":
-            market_weights = np.ones(NUM_ASSETS, dtype=float) / NUM_ASSETS
-            st.write("目前每項資產權重：", "、".join([f"{a}: {w:.2%}" for a, w in zip(ASSETS, market_weights)]))
-        else:
-            st.caption("請輸入各項資產的市場價值占比。程式會將輸入值正規化為總和 100%；請勿將示意數字當成真實市值。")
-            entered_weights = []
-            cols = st.columns(3)
-            for i, asset in enumerate(ASSETS):
-                with cols[i % 3]:
-                    entered_weights.append(
-                        st.number_input(
-                            f"{asset} 權重 (%)",
-                            min_value=0.0, max_value=100.0,
-                            value=round(100.0 / NUM_ASSETS, 2),
-                            step=1.0, key=f"bl_mkt_w_{i}"
-                        )
-                    )
-            weight_sum = float(np.sum(entered_weights))
-            if weight_sum <= 0:
-                st.warning("輸入權重總和為 0，暫時改用等權重代理。")
-                market_weights = np.ones(NUM_ASSETS) / NUM_ASSETS
-            else:
-                market_weights = np.asarray(entered_weights, dtype=float) / weight_sum
-                st.caption(f"輸入合計：{weight_sum:.2f}%；正規化後合計：{market_weights.sum():.2%}")
+    st.info(
+        "市場基準使用本次 DEMO 樣本資產等權重，並非台灣市場真實市值權重；"
+        "無風險利率與市場風險溢酬沿用 Excel「利率」工作表，與資產交易日對齊。"
+    )
+    market_weights = np.ones(NUM_ASSETS, dtype=float) / NUM_ASSETS
 
     try:
         pi, bl_delta, market_port_return, market_port_variance, raw_delta = calculate_market_prior(
@@ -736,50 +815,42 @@ else:
         market_port_variance = float(market_weights @ COV_MATRIX @ market_weights)
         raw_delta = np.nan
 
-    st.markdown("#### ② 建立您的投資觀點（Investor Views）")
-    st.caption("選擇想表達觀點的資產，輸入未來一年的年化預期報酬率，並設定對該項觀點的信心。這裡採用絕對觀點，較容易理解及驗證。")
-    default_views = ASSETS[:min(2, NUM_ASSETS)]
-    selected_view_assets = st.multiselect(
-        "選擇要設定觀點的資產",
-        options=ASSETS,
-        default=default_views,
-        key="bl_selected_view_assets"
+    st.markdown("#### ② 你對各標的未來一年的表現有什麼看法？")
+    st.caption(
+        "選擇「看好／中立／看壞」及信心程度即可。此 DEMO 將看法轉成相對市場均衡報酬 ±3 個百分點；"
+        "信心低／中／高分別對應 30%／60%／85%。這些都是教學假設，不是預測或投資建議。"
     )
-
+    sentiment_options = ["沒有看法", "看好", "中立", "看壞"]
+    confidence_options = ["低", "中", "高"]
+    sentiment_delta = {"看好": 0.03, "中立": 0.0, "看壞": -0.03}
+    confidence_map = {"低": 0.30, "中": 0.60, "高": 0.85}
+    selected_view_assets = []
     user_view_returns = {}
     user_confidences = {}
-    if selected_view_assets:
-        for asset in selected_view_assets:
-            idx = ASSETS.index(asset)
-            suggested_return = float(np.clip(pi[idx] * 100, -50.0, 100.0))
-            with st.container(border=True):
-                st.markdown(f"**{asset}**")
-                col_view, col_conf = st.columns(2)
-                with col_view:
-                    q_value = st.number_input(
-                        f"{asset} 預期年化報酬率 (%)",
-                        min_value=-100.0, max_value=200.0,
-                        value=round(suggested_return, 2),
-                        step=0.5, key=f"bl_q_{idx}"
-                    )
-                    if q_value > pi[idx] * 100 + 0.05:
-                        direction = "看好（高於市場均衡報酬）"
-                    elif q_value < pi[idx] * 100 - 0.05:
-                        direction = "看淡（低於市場均衡報酬）"
-                    else:
-                        direction = "中性（接近市場均衡報酬）"
-                with col_conf:
-                    confidence = st.slider(
-                        f"{asset} 觀點信心水準 (%)",
-                        min_value=5, max_value=95, value=60, step=5,
-                        key=f"bl_conf_{idx}"
-                    )
-                    st.caption("信心越高，模型對此項觀點的不確定性設定越低。")
-                user_view_returns[asset] = q_value / 100.0
-                user_confidences[asset] = confidence / 100.0
-                st.caption(f"系統判讀：{direction}；市場均衡報酬為 {pi[idx] * 100:.2f}%。")
-    else:
-        st.info("目前未選擇任何投資觀點，BL 後驗報酬將等於市場均衡報酬。")
+    view_columns = st.columns(3)
+    for idx, asset in enumerate(ASSETS):
+        with view_columns[idx % 3]:
+            st.markdown(f"**{asset}**")
+            sentiment = st.selectbox(
+                f"{asset} 的看法",
+                sentiment_options,
+                key=f"bl_sentiment_{idx}",
+            )
+            confidence = st.selectbox(
+                f"{asset} 的信心程度",
+                confidence_options,
+                index=1,
+                key=f"bl_confidence_{idx}",
+                disabled=sentiment == "沒有看法",
+            )
+        if sentiment != "沒有看法":
+            selected_view_assets.append(asset)
+            user_view_returns[asset] = float(
+                pi[idx] + sentiment_delta[sentiment]
+            )
+            user_confidences[asset] = confidence_map[confidence]
+    if not selected_view_assets:
+        st.info("目前沒有設定投資觀點，BL 後驗報酬將等於市場均衡報酬。")
     P, Q, Omega = build_absolute_views(
         ASSETS, selected_view_assets, user_view_returns, user_confidences,
         COV_MATRIX, tau=BL_TAU
@@ -787,9 +858,18 @@ else:
     mu_bl = calculate_black_litterman(pi, COV_MATRIX, P, Q, Omega, tau=BL_TAU)
 
     # MVO 與 BL 使用相同的風險分數、共變異數矩陣、權重限制及最佳化方法。
-    bl_weights, bl_opt_return, bl_opt_vol = optimize_portfolio_with_returns(
-        mu_bl, risk_norm, COV_MATRIX
-    )
+    try:
+        bl_weights, bl_opt_return, bl_opt_vol = optimize_portfolio_with_returns(
+            mu_bl,
+            effective_risk_score,
+            COV_MATRIX,
+            max_asset_weight=issuer_cap,
+            reference_weights=current_weights,
+            turnover_budget=turnover_budget,
+        )
+    except (RuntimeError, ValueError) as exc:
+        st.error(f"Black–Litterman 投資組合求解失敗：{exc}")
+        st.stop()
 
     with st.expander("③ 檢視 BL 模型參數與計算結果", expanded=False):
         st.write(f"市場投資組合年化報酬（代理）：**{market_port_return:.2%}**")
@@ -888,7 +968,10 @@ else:
             "證券標的代碼": ASSETS,
             "年化預期報酬率 (E(R))": [f"{r * 100:.2f} %" for r in MEAN_RETURNS],
             "年化波動度 (標準差 σ)": [f"{v * 100:.2f} %" for v in asset_vols],
-            "個別夏普值 (Rf=1.5%)": [f"{(r - 0.015) / v:.2f}" for r, v in zip(MEAN_RETURNS, asset_vols)]
+            "個別夏普值 (Excel Rf)": [
+                f"{(r - RISK_FREE_RATE) / v:.2f}" if v > 1e-12 else "0.00"
+                for r, v in zip(MEAN_RETURNS, asset_vols)
+            ]
         })
         st.dataframe(df_asset_stat, use_container_width=True, hide_index=True)
 
@@ -922,11 +1005,11 @@ else:
         st.markdown("#### 4. 投資組合風險與報酬計算數學公式驗證")
         st.latex(r"E(R_p) = \mathbf{w}^T \boldsymbol{\mu} = \sum_{i=1}^N w_i E(R_i)")
         st.latex(r"\sigma_p = \sqrt{\mathbf{w}^T \boldsymbol{\Sigma} \mathbf{w}} = \sqrt{\sum_{i=1}^N \sum_{j=1}^N w_i w_j \sigma_{ij}}")
-        st.info(f"""
+        st.info(fr"""
         **當前最適投資組合數值實證結果：**
         * 投資組合預期年化報酬率 $E(R_p)$：**{opt_r * 100:.2f} %**
         * 投資組合年化波動風險 $\sigma_p$：**{opt_vol * 100:.2f} %**
-        * 夏普比率 (Sharpe Ratio, 無風險利率 1.5%)：**{(opt_r - 0.015) / opt_vol:.2f}**
+        * 夏普比率 (Sharpe Ratio, Excel 無風險利率)：**{calculate_portfolio_sharpe(opt_r, opt_vol):.2f}**
         """)
     # =====================================================
     # 功能 1：效率前緣圖與三大組合概念解說
@@ -1155,7 +1238,14 @@ else:
                 sensitivity_map, COV_MATRIX, tau=BL_TAU
             )
             mu_s = calculate_black_litterman(pi, COV_MATRIX, P_s, Q_s, O_s, tau=BL_TAU)
-            w_s, r_s, v_s = optimize_portfolio_with_returns(mu_s, risk_norm, COV_MATRIX)
+            w_s, r_s, v_s = optimize_portfolio_with_returns(
+                mu_s,
+                effective_risk_score,
+                COV_MATRIX,
+                max_asset_weight=issuer_cap,
+                reference_weights=current_weights,
+                turnover_budget=turnover_budget,
+            )
             row = {
                 "觀點信心水準": f"{conf_level:.0%}",
                 "組合年化預期報酬": f"{r_s:.2%}",
@@ -1179,17 +1269,18 @@ else:
     # =====================================================
     # 功能 2：資金與經驗設定
     # =====================================================
-    st.subheader("💰 2. 總投資金額設定")
-    total_capital = st.number_input(
-        "請填寫預計投入之總金額 (TWD)：",
-        min_value=1000, max_value=100000000, value=500000, step=50000
+    st.subheader("💰 2. 可投資金額配置")
+    total_capital = investable_capital
+    st.caption(
+        f"依前述流動性預留計算，可投資本金為 NT$ {total_capital:,.0f}；"
+        "現金預留未納入風險資產權重。"
     )
 
    # =====================================================
     # 功能 3：互動式配置表與甜甜圈圖（嚴格鎖定 100% 機制 - 防呆修復版）
     # =====================================================
     st.subheader("🥧 3. 最適資產配置權重表與圓餅圖")
-    st.caption("權重總和嚴格限定為 100%。若拉動拉桿發現無法增加，代表目前總權重已滿，需先調降其他標的釋出額度。")
+    st.caption("投資標的權重上限為 100%；未配置部分會保留為現金，不會自動分配到其他標的。")
 
     # 股票清單或風險分數改變時，重新初始化配置權重
     saved_weights = st.session_state.get("user_weights", {})
@@ -1199,6 +1290,7 @@ else:
     if (
         saved_assets != current_assets
         or st.session_state.get("cached_risk_norm") != risk_norm
+        or st.session_state.get("cached_issuer_cap") != issuer_cap
     ):
         # 移除舊股票對應的拉桿狀態
         for ticker in saved_assets - current_assets:
@@ -1222,6 +1314,7 @@ else:
             st.session_state[f"slider_{ticker}"] = weight
 
         st.session_state.cached_risk_norm = risk_norm
+        st.session_state.cached_issuer_cap = issuer_cap
     col_sliders, col_chart = st.columns([1, 1])
 
     with col_sliders:
@@ -1260,6 +1353,10 @@ else:
                 if t != ticker
             )
             allowed_max = max(curr_val, 100 - other_sum)
+            allowed_max = min(
+                allowed_max,
+                int(np.floor(issuer_cap * 100 + 1e-9)),
+            )
 
             # 情況 A：額度為 0 且無法調高（使用 disabled 鎖定，避免 min == max 報錯）
             if allowed_max <= 0:
@@ -1298,6 +1395,13 @@ else:
         w = st.session_state.user_weights[ticker]
         amount = int(round(total_capital * (w / 100.0)))
         portfolio_rows.append({"證券標的": ticker, "配置權重 (%)": f"{w} %", "配置金額 (TWD)": f"{amount:,} 元", "數值權重": w})
+    unallocated_weight = max(0, 100 - sum(st.session_state.user_weights.values()))
+    portfolio_rows.append({
+        "證券標的": "現金（未配置）",
+        "配置權重 (%)": f"{unallocated_weight} %",
+        "配置金額 (TWD)": f"{int(round(total_capital * unallocated_weight / 100)):,} 元",
+        "數值權重": unallocated_weight,
+    })
     df_port = pd.DataFrame(portfolio_rows)
 
     with col_chart:
@@ -1319,6 +1423,139 @@ else:
 
     st.write("##### 資產配置明細清單")
     st.dataframe(df_port[["證券標的", "配置權重 (%)", "配置金額 (TWD)"]], use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.subheader("再平衡監控與建議（模擬，不下單）")
+    rebalance_method = st.selectbox(
+        "觸發方式",
+        ["閥值", "定期", "現金流"],
+        key="rebalance_method",
+    )
+    threshold = 0.05
+    review_due = True
+    cash_flow = 0.0
+    cost_bps = st.number_input(
+        "估計單邊交易成本 (基點)",
+        min_value=0.0,
+        max_value=500.0,
+        value=10.0,
+        step=1.0,
+        help="教學假設；買入與賣出均按交易金額估算，不含稅費或市場衝擊。",
+        key="rebalance_cost_bps",
+    )
+    if rebalance_method == "閥值":
+        threshold = st.slider(
+            "權重偏離容忍值 (%)",
+            min_value=1,
+            max_value=20,
+            value=5,
+            step=1,
+            key="rebalance_threshold",
+        ) / 100.0
+    elif rebalance_method == "定期":
+        review_due = st.checkbox("本期已到定期檢視日", value=True, key="rebalance_review_due")
+    else:
+        cash_flow = st.number_input(
+            "本次可投入現金流 (TWD)",
+            min_value=0,
+            max_value=100000000,
+            value=0,
+            step=10000,
+            key="rebalance_cash_flow",
+        )
+
+    plan = calculate_rebalance_plan(
+        current_weights,
+        opt_weights,
+        rebalance_method,
+        threshold=threshold,
+        cash_flow=float(cash_flow),
+        review_due=review_due,
+        portfolio_value=total_capital,
+    )
+    if rebalance_method == "現金流":
+        trade_values = np.asarray(plan["recommended"], dtype=float)
+    else:
+        trade_values = np.asarray(plan["recommended"], dtype=float) * total_capital
+    try:
+        rebalance_impact = estimate_rebalance_impact(
+            current_weights,
+            trade_values,
+            MEAN_RETURNS,
+            COV_MATRIX,
+            total_capital,
+            cost_bps,
+        )
+    except ValueError as exc:
+        st.error(f"無法計算再平衡影響：{exc}")
+        st.stop()
+    if not plan["triggered"]:
+        st.success("目前未達再平衡觸發條件，或沒有可用的新增現金流。")
+    elif rebalance_method == "現金流":
+        st.info("現金流模式只建議以新增資金補足低配資產，不會因本次建議賣出持倉。")
+    else:
+        st.warning("已觸發模擬再平衡。實際交易前仍須檢查交易成本、稅務與帳戶限制。")
+
+    rebalance_rows = []
+    for index, asset in enumerate(ASSETS):
+        suggested = float(plan["recommended"][index])
+        if rebalance_method == "現金流":
+            action_amount = suggested
+            action = "買入" if action_amount > 0 else "不交易"
+        else:
+            action_amount = suggested * total_capital
+            action = "買入" if action_amount > 0 else "賣出" if action_amount < 0 else "不交易"
+        rebalance_rows.append({
+            "資產": asset,
+            "目前權重": f"{current_weights[index]:.1%}",
+            "目標權重": f"{opt_weights[index]:.1%}",
+            "建議後權重": f"{rebalance_impact['after_weights'][index]:.1%}",
+            "偏離": f"{plan['drift'][index]:+.1%}",
+            "建議": action,
+            "建議金額 (TWD)": f"{abs(action_amount):,.0f}",
+        })
+    st.dataframe(pd.DataFrame(rebalance_rows), use_container_width=True, hide_index=True)
+    impact_cols = st.columns(3)
+    impact_cols[0].metric(
+        "估計交易成本",
+        f"NT$ {rebalance_impact['transaction_cost']:,.0f}",
+    )
+    impact_cols[1].metric(
+        "年化預期報酬變化",
+        f"{(rebalance_impact['after_return'] - rebalance_impact['before_return']):+.2%}",
+        f"調整後 {rebalance_impact['after_return']:.2%}",
+    )
+    impact_cols[2].metric(
+        "年化波動率變化",
+        f"{(rebalance_impact['after_volatility'] - rebalance_impact['before_volatility']):+.2%}",
+        f"調整後 {rebalance_impact['after_volatility']:.2%}",
+    )
+    st.caption(
+        "風險／報酬為以歷史年化平均與共變異數計算的示意估計；"
+        "交易成本為使用者輸入的教學假設，不代表實際券商費率。"
+    )
+
+    with st.expander("數據治理與可追溯性狀態", expanded=False):
+        st.write(f"模型版本：**{MODEL_VERSION}**")
+        st.write(
+            f"樣本期間：**{RETURNS_DF.index.min():%Y-%m-%d} 至 "
+            f"{RETURNS_DF.index.max():%Y-%m-%d}**；完整對齊報酬觀測：**{len(RETURNS_DF):,}**"
+        )
+        quality_rows = []
+        for asset in ASSETS:
+            series = RETURNS_DF[asset]
+            quality_rows.append({
+                "資產": asset,
+                "有效報酬筆數": int(series.notna().sum()),
+                "缺失值": int(series.isna().sum()),
+                "非有限值": int((~np.isfinite(series.to_numpy())).sum()),
+            })
+        st.dataframe(pd.DataFrame(quality_rows), use_container_width=True, hide_index=True)
+        st.warning(
+            "目前僅檢查輸入檔的日期、價格及報酬數值，並以所有標的共同交易日計算；"
+            "來源檔未提供點時修訂記錄、下市標的歷史或存續者完整名單，因此不能宣稱已排除前瞻偏誤或生存者偏誤。"
+            "此原型亦未提供持久化稽核紀錄、版本回退或人工覆核工作流。"
+        )
 
     # 重新測驗
     if st.button("🔄 重新開始（選擇使用方式）"):
