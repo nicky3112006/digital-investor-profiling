@@ -472,90 +472,64 @@ QUESTIONS = [
      "options": [("A", "保持原有策略，不受影響。", 1), ("B", "考慮調整投資方式。", 2), ("C", "感到焦慮，想追趕報酬。", 3), ("D", "覺得自己投資失敗。", 4)]}
 ]
 
-# =========================================================
-# 4. 狀態初始化
-# =========================================================
-if "current_q" not in st.session_state:
-    st.session_state.current_q = 0
-if "answers" not in st.session_state:
-    st.session_state.answers = {}
-if "submitted" not in st.session_state:
-    st.session_state.submitted = False
+PRESET_PROFILES = {
+    "student": {
+        "name": "學生（Student）",
+        "description": "虛構學生：資金有限、投資經驗較少，以長期累積資產及學習投資為目標。",
+        "answers": {
+            "Q1": "B", "Q2": "C", "Q3": "D", "Q4": "B", "Q5": "B",
+            "Q6": "A", "Q7": "B", "Q8": "C", "Q9": "C", "Q10": "B",
+            "Q11": "A", "Q12": "B", "Q13": "B", "Q14": "B", "Q15": "B",
+            "Q16": "A", "Q17": "B", "Q18": "C", "Q19": "E", "Q20": "B",
+        },
+    },
+    "employee": {
+        "name": "上班族（Employee）",
+        "description": "虛構上班族：有固定薪資與基本投資經驗，著重長期資產累積及退休準備。",
+        "answers": {
+            "Q1": "C", "Q2": "C", "Q3": "C", "Q4": "C", "Q5": "B",
+            "Q6": "C", "Q7": "C", "Q8": "D", "Q9": "C", "Q10": "C",
+            "Q11": "B", "Q12": "C", "Q13": "C", "Q14": "C", "Q15": "B",
+            "Q16": "B", "Q17": "D", "Q18": "D", "Q19": "D", "Q20": "B",
+        },
+    },
+    "retiree": {
+        "name": "退休族（Retiree）",
+        "description": "虛構退休族：具一定理財經驗，重視生活支出、資金流動性與資產穩定。",
+        "answers": {
+            "Q1": "B", "Q2": "B", "Q3": "B", "Q4": "B", "Q5": "B",
+            "Q6": "C", "Q7": "C", "Q8": "D", "Q9": "D", "Q10": "C",
+            "Q11": "A", "Q12": "C", "Q13": "B", "Q14": "C", "Q15": "C",
+            "Q16": "A", "Q17": "D", "Q18": "B", "Q19": "D", "Q20": "A",
+        },
+    },
+}
 
-# 標題區
-st.title("🤖 理財機器人：數位投資者輪廓 × MPT 資產配置系統")
-st.caption("結合 Investor Risk Profiling、行為財務學分析與現代投資組合理論（MPT）動態求解最適權重。")
 
-# =========================================================
-# 5. 問卷翻頁互動介面 (Wizard)
-# =========================================================
-if not st.session_state.submitted:
-    total_q = len(QUESTIONS)
-    curr_idx = st.session_state.current_q
-    q_data = QUESTIONS[curr_idx]
+def get_preset_answers(profile_id):
+    """Convert a complete set of option letters into the questionnaire's original scores."""
+    answers_by_id = PRESET_PROFILES[profile_id]["answers"]
+    question_ids = {question["id"] for question in QUESTIONS}
+    if set(answers_by_id) != question_ids:
+        raise ValueError(f"{profile_id} 預設情境的答案必須完整對應所有問卷題目。")
 
-    # 進度指示
-    progress = (curr_idx + 1) / total_q
-    st.progress(progress)
-    st.markdown(f"**進度：第 {curr_idx + 1} 題 / 共 {total_q} 題**")
+    scores = {}
+    for question in QUESTIONS:
+        selected_option = answers_by_id[question["id"]]
+        option_scores = {
+            option[0]: option[2] for option in question["options"]
+        }
+        if selected_option not in option_scores:
+            raise ValueError(
+                f"{profile_id} 預設情境在 {question['id']} 使用了無效選項。"
+            )
+        scores[question["id"]] = option_scores[selected_option]
+    return scores
 
-    st.markdown(f"""
-    <div class="card">
-        <h3 style="color:#38bdf8; margin-bottom: 4px;">{q_data['id']}. {q_data['zh']}</h3>
-        <p style="color:#94a3b8; font-size:14px; margin-bottom: 20px;">{q_data['en']}</p>
-    </div>
-    """, unsafe_allow_html=True)
 
-    # 選項
-    opt_labels = [f"{opt[0]}. {opt[1]}" for opt in q_data["options"]]
-    opt_score_map = {f"{opt[0]}. {opt[1]}": opt[2] for opt in q_data["options"]}
-
-    prev_selected_score = st.session_state.answers.get(q_data["id"], None)
-    default_idx = None
-    if prev_selected_score is not None:
-        for idx, opt in enumerate(q_data["options"]):
-            if opt[2] == prev_selected_score:
-                default_idx = idx
-
-    choice = st.radio(
-        "請選擇符合您的答案：",
-        options=opt_labels,
-        index=default_idx,
-        key=f"radio_{q_data['id']}",
-        label_visibility="collapsed"
-    )
-
-    col1, col2, col3 = st.columns([1, 4, 1])
-    with col1:
-        if curr_idx > 0:
-            if st.button("⬅ 上一題"):
-                st.session_state.current_q -= 1
-                st.rerun()
-
-    with col3:
-        if curr_idx < total_q - 1:
-            if st.button("下一題 ➡"):
-                if choice:
-                    st.session_state.answers[q_data["id"]] = opt_score_map[choice]
-                    st.session_state.current_q += 1
-                    st.rerun()
-                else:
-                    st.warning("請先選取答案！")
-        else:
-            if st.button("🚀 提交分析"):
-                if choice:
-                    st.session_state.answers[q_data["id"]] = opt_score_map[choice]
-                    st.session_state.submitted = True
-                    st.rerun()
-
-# =========================================================
-# 6. MPT 分析結果儀表板
-# =========================================================
-else:
-    ans = st.session_state.answers
-
-    # 計分模型
-    risk_raw = sum([ans.get(f"Q{i}", 2) for i in range(1, 6)])
+def score_assessment(answers):
+    """Use the same questionnaire scoring rules for preset and user-provided answers."""
+    risk_raw = sum(answers[f"Q{i}"] for i in range(1, 6))
     risk_norm = round((risk_raw - 5) / 15 * 100, 1)
 
     if risk_norm <= 33.3:
@@ -565,11 +539,132 @@ else:
     else:
         investor_type = "積極型投資人 (Aggressive)"
 
-    q6_raw = ans.get("Q6", 2)
-    fam_norm = round((q6_raw - 1) / 3 * 100, 1)
-    fin_raw = sum([ans.get(f"Q{i}", 2) for i in range(13, 19)])
+    fam_norm = round((answers["Q6"] - 1) / 3 * 100, 1)
+    fin_raw = sum(answers[f"Q{i}"] for i in range(13, 19))
     fin_norm = round((fin_raw - 6) / 18 * 100, 1)
-    intersection = min(risk_norm, fin_norm, fam_norm)
+    return {
+        "risk_norm": risk_norm,
+        "investor_type": investor_type,
+        "fam_norm": fam_norm,
+        "fin_norm": fin_norm,
+        "intersection": min(risk_norm, fin_norm, fam_norm),
+    }
+
+# =========================================================
+# 4. 狀態初始化
+# =========================================================
+if "current_q" not in st.session_state:
+    st.session_state.current_q = 0
+if "answers" not in st.session_state:
+    st.session_state.answers = {}
+if "submitted" not in st.session_state:
+    st.session_state.submitted = False
+if "selected_profile" not in st.session_state:
+    st.session_state.selected_profile = None
+
+# 標題區
+st.title("🤖 理財機器人：數位投資者輪廓 × MPT 資產配置系統")
+st.caption("結合 Investor Risk Profiling、行為財務學分析與現代投資組合理論（MPT）動態求解最適權重。")
+
+# =========================================================
+# 5. 問卷翻頁互動介面 (Wizard)
+# =========================================================
+if not st.session_state.submitted:
+    st.subheader("選擇使用方式")
+    entry_mode = st.radio(
+        "您想如何開始？",
+        ["使用預設使用者資料", "自行填寫問卷"],
+        horizontal=True,
+        key="entry_mode",
+    )
+    if entry_mode == "使用預設使用者資料":
+        st.caption(
+            "選擇一個虛構示範情境，即可載入完整問卷答案並直接進入分析。"
+            "示範結果不代表所有相同職業者的風險偏好。"
+        )
+        profile_columns = st.columns(3)
+        for column, (profile_id, profile) in zip(profile_columns, PRESET_PROFILES.items()):
+            with column:
+                st.markdown(f"### {profile['name']}")
+                st.write(profile["description"])
+                if st.button("使用此示範資料", key=f"use_profile_{profile_id}", use_container_width=True):
+                    st.session_state.answers = get_preset_answers(profile_id)
+                    st.session_state.selected_profile = profile_id
+                    st.session_state.submitted = True
+                    st.rerun()
+    else:
+        total_q = len(QUESTIONS)
+        curr_idx = st.session_state.current_q
+        q_data = QUESTIONS[curr_idx]
+
+        st.progress((curr_idx + 1) / total_q)
+        st.markdown(f"**進度：第 {curr_idx + 1} 題 / 共 {total_q} 題**")
+        st.markdown(f"""
+        <div class="card">
+            <h3 style="color:#38bdf8; margin-bottom: 4px;">{q_data['id']}. {q_data['zh']}</h3>
+            <p style="color:#94a3b8; font-size:14px; margin-bottom: 20px;">{q_data['en']}</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        opt_labels = [f"{opt[0]}. {opt[1]}" for opt in q_data["options"]]
+        opt_score_map = {f"{opt[0]}. {opt[1]}": opt[2] for opt in q_data["options"]}
+
+        prev_selected_score = st.session_state.answers.get(q_data["id"], None)
+        default_idx = None
+        if prev_selected_score is not None:
+            for idx, opt in enumerate(q_data["options"]):
+                if opt[2] == prev_selected_score:
+                    default_idx = idx
+
+        choice = st.radio(
+            "請選擇符合您的答案：",
+            options=opt_labels,
+            index=default_idx,
+            key=f"radio_{q_data['id']}",
+            label_visibility="collapsed"
+        )
+
+        col1, col2, col3 = st.columns([1, 4, 1])
+        with col1:
+            if curr_idx > 0:
+                if st.button("⬅ 上一題"):
+                    st.session_state.current_q -= 1
+                    st.rerun()
+
+        with col3:
+            if curr_idx < total_q - 1:
+                if st.button("下一題 ➡"):
+                    if choice:
+                        st.session_state.answers[q_data["id"]] = opt_score_map[choice]
+                        st.session_state.current_q += 1
+                        st.rerun()
+                    else:
+                        st.warning("請先選取答案！")
+            elif st.button("🚀 提交分析"):
+                if choice:
+                    st.session_state.answers[q_data["id"]] = opt_score_map[choice]
+                    st.session_state.selected_profile = None
+                    st.session_state.submitted = True
+                    st.rerun()
+
+# =========================================================
+# 6. MPT 分析結果儀表板
+# =========================================================
+else:
+    ans = st.session_state.answers
+
+    assessment = score_assessment(ans)
+    risk_norm = assessment["risk_norm"]
+    investor_type = assessment["investor_type"]
+    fam_norm = assessment["fam_norm"]
+    fin_norm = assessment["fin_norm"]
+    intersection = assessment["intersection"]
+
+    if st.session_state.selected_profile:
+        profile = PRESET_PROFILES[st.session_state.selected_profile]
+        st.info(f"示範情境：**{profile['name']}** — {profile['description']}")
+    else:
+        st.info("個人化評估結果：此分析依據您填寫的問卷答案計算。")
 
     # 執行 MPT 數學最佳化
     opt_weights, opt_r, opt_vol = optimize_portfolio_for_user(risk_norm)
@@ -1226,10 +1321,11 @@ else:
     st.dataframe(df_port[["證券標的", "配置權重 (%)", "配置金額 (TWD)"]], use_container_width=True, hide_index=True)
 
     # 重新測驗
-    if st.button("🔄 重新進行風險問卷測驗"):
+    if st.button("🔄 重新開始（選擇使用方式）"):
         st.session_state.submitted = False
         st.session_state.current_q = 0
         st.session_state.answers = {}
+        st.session_state.selected_profile = None
         if "user_weights" in st.session_state:
             del st.session_state["user_weights"]
         for ticker in ASSETS:
