@@ -8,6 +8,10 @@ import scipy.optimize as sco
 import plotly.graph_objects as go
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
+from demo_profiles import (
+    PRESET_PROFILES,
+    calculate_demo_investable_capital,
+)
 from market_data import (
     DEFAULT_TEJ_ASSETS,
     TEJ_PRICE_DATASET,
@@ -464,40 +468,6 @@ QUESTIONS = [
      "options": [("A", "保持原有策略，不受影響。", 1), ("B", "考慮調整投資方式。", 2), ("C", "感到焦慮，想追趕報酬。", 3), ("D", "覺得自己投資失敗。", 4)]}
 ]
 
-PRESET_PROFILES = {
-    "student": {
-        "name": "學生（Student）",
-        "description": "虛構學生：資金有限、投資經驗較少，以長期累積資產及學習投資為目標。",
-        "answers": {
-            "Q1": "B", "Q2": "C", "Q3": "D", "Q4": "B", "Q5": "B",
-            "Q6": "A", "Q7": "B", "Q8": "C", "Q9": "C", "Q10": "B",
-            "Q11": "A", "Q12": "B", "Q13": "B", "Q14": "B", "Q15": "B",
-            "Q16": "A", "Q17": "B", "Q18": "C", "Q19": "E", "Q20": "B",
-        },
-    },
-    "employee": {
-        "name": "上班族（Employee）",
-        "description": "虛構上班族：有固定薪資與基本投資經驗，著重長期資產累積及退休準備。",
-        "answers": {
-            "Q1": "C", "Q2": "C", "Q3": "C", "Q4": "C", "Q5": "B",
-            "Q6": "C", "Q7": "C", "Q8": "D", "Q9": "C", "Q10": "C",
-            "Q11": "B", "Q12": "C", "Q13": "C", "Q14": "C", "Q15": "B",
-            "Q16": "B", "Q17": "D", "Q18": "D", "Q19": "D", "Q20": "B",
-        },
-    },
-    "retiree": {
-        "name": "退休族（Retiree）",
-        "description": "虛構退休族：具一定理財經驗，重視生活支出、資金流動性與資產穩定。",
-        "answers": {
-            "Q1": "B", "Q2": "B", "Q3": "B", "Q4": "B", "Q5": "B",
-            "Q6": "C", "Q7": "C", "Q8": "D", "Q9": "D", "Q10": "C",
-            "Q11": "A", "Q12": "C", "Q13": "B", "Q14": "C", "Q15": "C",
-            "Q16": "A", "Q17": "D", "Q18": "B", "Q19": "D", "Q20": "A",
-        },
-    },
-}
-
-
 def get_preset_answers(profile_id):
     """Convert a complete set of option letters into the questionnaire's original scores."""
     answers_by_id = PRESET_PROFILES[profile_id]["answers"]
@@ -542,6 +512,34 @@ def score_assessment(answers):
         "intersection": min(risk_norm, fin_norm, fam_norm),
     }
 
+
+def render_demo_profile(profile):
+    """Render the fictional persona and financial facts as a read-only table."""
+    emergency_reserve = profile["monthly_expenses"] * profile["reserve_months"]
+    rows = [
+        ("姓名與年齡", f"{profile['full_name']}，{profile['age']} 歲"),
+        ("身分與職業", f"{profile['identity']}；{profile['occupation']}"),
+        ("背景說明", profile["background"]),
+        ("收入來源", profile["income_source"]),
+        ("每月收入", f"NT$ {profile['monthly_income']:,}"),
+        ("每月必要支出", f"NT$ {profile['monthly_expenses']:,}"),
+        ("每月可儲蓄金額", f"NT$ {profile['monthly_savings']:,}"),
+        ("現有現金儲蓄", f"NT$ {profile['cash_savings']:,}"),
+        ("預計投資金額", f"NT$ {profile['planned_investment']:,}"),
+        ("投資目標", profile["investment_goal"]),
+        ("投資風格", profile["investment_style"]),
+        ("投資期限", profile["investment_horizon"]),
+        (
+            "緊急預備金",
+            f"{profile['reserve_months']} 個月，NT$ {emergency_reserve:,}",
+        ),
+        ("風險承受意願", f"{profile['risk_willingness']}/100"),
+        ("流動性需求", profile["liquidity_need"]),
+        ("投資經驗", profile["investment_experience"]),
+    ]
+    st.caption("以下為課堂展示用 DEMO 虛構資料，非真實投資人資料；此資料為唯讀。")
+    st.table(pd.DataFrame(rows, columns=["資料項目", "模擬人物資料"]))
+
 # =========================================================
 # 4. 狀態初始化
 # =========================================================
@@ -568,25 +566,29 @@ if not st.session_state.submitted:
     st.subheader("選擇使用方式")
     entry_mode = st.radio(
         "您想如何開始？",
-        ["使用預設使用者資料", "自行填寫問卷"],
+        ["模擬人物分析模式", "自行填寫問卷（真實使用者模式）"],
         horizontal=True,
         key="entry_mode",
     )
-    if entry_mode == "使用預設使用者資料":
-        st.caption(
-            "選擇一個虛構示範情境，即可載入完整問卷答案並直接進入分析。"
-            "示範結果不代表所有相同職業者的風險偏好。"
+    if entry_mode == "模擬人物分析模式":
+        st.caption("選擇一位虛構人物；背景、財務及風險資料會自動載入並以唯讀方式呈現。")
+        selected_profile_id = st.selectbox(
+            "選擇模擬人物",
+            options=list(PRESET_PROFILES),
+            format_func=lambda profile_id: PRESET_PROFILES[profile_id]["name"],
+            key="preset_profile_choice",
         )
-        profile_columns = st.columns(3)
-        for column, (profile_id, profile) in zip(profile_columns, PRESET_PROFILES.items()):
-            with column:
-                st.markdown(f"### {profile['name']}")
-                st.write(profile["description"])
-                if st.button("使用此示範資料", key=f"use_profile_{profile_id}", use_container_width=True):
-                    st.session_state.answers = get_preset_answers(profile_id)
-                    st.session_state.selected_profile = profile_id
-                    st.session_state.submitted = True
-                    st.rerun()
+        selected_profile = PRESET_PROFILES[selected_profile_id]
+        render_demo_profile(selected_profile)
+        if st.button(
+            "使用此人物進行資產配置分析",
+            key="analyze_demo_profile",
+            use_container_width=True,
+        ):
+            st.session_state.answers = get_preset_answers(selected_profile_id)
+            st.session_state.selected_profile = selected_profile_id
+            st.session_state.submitted = True
+            st.rerun()
     else:
         total_q = len(QUESTIONS)
         curr_idx = st.session_state.current_q
@@ -646,6 +648,31 @@ if not st.session_state.submitted:
 # 6. MPT 分析結果儀表板
 # =========================================================
 else:
+    if st.session_state.selected_profile:
+        selected_profile_id = st.selectbox(
+            "切換模擬人物",
+            options=list(PRESET_PROFILES),
+            index=list(PRESET_PROFILES).index(st.session_state.selected_profile),
+            format_func=lambda profile_id: PRESET_PROFILES[profile_id]["name"],
+            key="analysis_profile_selector",
+        )
+        if selected_profile_id != st.session_state.selected_profile:
+            st.session_state.selected_profile = selected_profile_id
+            st.session_state.answers = get_preset_answers(selected_profile_id)
+            st.session_state.user_weights = {}
+            for key in list(st.session_state):
+                if key.startswith(("slider_", "current_weight_")):
+                    del st.session_state[key]
+            for key in (
+                "cached_risk_norm",
+                "cached_effective_risk_score",
+                "cached_issuer_cap",
+                "issuer_cap",
+                "turnover_budget",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
+
     ans = st.session_state.answers
 
     assessment = score_assessment(ans)
@@ -657,69 +684,85 @@ else:
 
     if st.session_state.selected_profile:
         profile = PRESET_PROFILES[st.session_state.selected_profile]
-        st.info(f"示範情境：**{profile['name']}** — {profile['description']}")
+        st.subheader("模擬人物背景與財務資料")
+        st.caption(profile["description"])
+        render_demo_profile(profile)
     else:
         st.info("個人化評估結果：此分析依據您填寫的問卷答案計算。")
 
-    st.subheader("適合度與投資限制")
-    st.caption("問卷分數只是輸入之一；此原型將財務承受力、目標年限與當下風險狀態納入配置分數，並套用單一標的上限及換手率限制。")
-    profile_col1, profile_col2 = st.columns(2)
-    with profile_col1:
-        investment_goal = st.selectbox(
-            "投資目標",
-            ["退休", "教育基金", "購屋", "其他"],
-            key="investment_goal",
-        )
-        horizon_label = st.selectbox(
-            "預計使用資金時間",
-            ["1 年內", "1–3 年", "3–5 年", "5–10 年", "10 年以上"],
-            index=3,
-            key="investment_horizon",
-        )
-        horizon_score_cap = {
-            "1 年內": 20.0,
-            "1–3 年": 40.0,
-            "3–5 年": 60.0,
-            "5–10 年": 80.0,
-            "10 年以上": 100.0,
-        }[horizon_label]
-    with profile_col2:
-        current_stress_score = st.slider(
-            "目前承受市場波動的把握度",
-            min_value=0,
-            max_value=100,
-            value=100,
-            step=5,
-            help="這是自我回報的風險狀態，不是 LLM/NLP 情緒分析。",
-            key="current_stress_score",
-        )
-        total_capital = st.number_input(
-            "預計投入總金額 (TWD)",
-            min_value=1000,
-            max_value=100000000,
-            value=500000,
-            step=50000,
-            key="investment_capital",
-        )
-        monthly_expenses = st.number_input(
-            "每月必要支出 (TWD)",
-            min_value=0,
-            max_value=5000000,
-            value=30000,
-            step=5000,
-            key="monthly_expenses",
-        )
-        reserve_months = st.number_input(
-            "預留緊急現金月數",
-            min_value=0,
-            max_value=24,
-            value=6,
-            step=1,
-            key="reserve_months",
-        )
+    if st.session_state.selected_profile:
+        profile = PRESET_PROFILES[st.session_state.selected_profile]
+        investment_goal = profile["investment_goal"]
+        horizon_label = profile["investment_horizon"]
+        current_stress_score = profile["risk_willingness"]
+        total_capital = profile["cash_savings"]
+        monthly_expenses = profile["monthly_expenses"]
+        reserve_months = profile["reserve_months"]
+        planned_investment = profile["planned_investment"]
+    else:
+        st.subheader("適合度與投資限制")
+        st.caption("問卷分數只是輸入之一；此原型將財務承受力、目標年限與當下風險狀態納入配置分數，並套用單一標的上限及換手率限制。")
+        profile_col1, profile_col2 = st.columns(2)
+        with profile_col1:
+            investment_goal = st.selectbox(
+                "投資目標",
+                ["退休", "教育基金", "購屋", "其他"],
+                key="investment_goal",
+            )
+            horizon_label = st.selectbox(
+                "預計使用資金時間",
+                ["1 年內", "1–3 年", "3–5 年", "5–10 年", "10 年以上"],
+                index=3,
+                key="investment_horizon",
+            )
+        with profile_col2:
+            current_stress_score = st.slider(
+                "目前承受市場波動的把握度",
+                min_value=0,
+                max_value=100,
+                value=100,
+                step=5,
+                help="這是自我回報的風險狀態，不是 LLM/NLP 情緒分析。",
+                key="current_stress_score",
+            )
+            total_capital = st.number_input(
+                "預計投入總金額 (TWD)",
+                min_value=1000,
+                max_value=100000000,
+                value=500000,
+                step=50000,
+                key="investment_capital",
+            )
+            monthly_expenses = st.number_input(
+                "每月必要支出 (TWD)",
+                min_value=0,
+                max_value=5000000,
+                value=30000,
+                step=5000,
+                key="monthly_expenses",
+            )
+            reserve_months = st.number_input(
+                "預留緊急現金月數",
+                min_value=0,
+                max_value=24,
+                value=6,
+                step=1,
+                key="reserve_months",
+            )
+        planned_investment = total_capital
 
+    horizon_score_cap = {
+        "1 年內": 20.0,
+        "1–3 年": 40.0,
+        "3–5 年": 60.0,
+        "5–10 年": 80.0,
+        "10 年以上": 100.0,
+    }[horizon_label]
     liquidity_reserve = float(monthly_expenses * reserve_months)
-    investable_capital = float(total_capital - liquidity_reserve)
+    available_after_reserve = float(total_capital - liquidity_reserve)
+    investable_capital = min(float(planned_investment), available_after_reserve)
+    if st.session_state.selected_profile:
+        investable_capital = calculate_demo_investable_capital(profile)
     st.info(
         f"目標：{investment_goal}｜流動性預留：NT$ {liquidity_reserve:,.0f}｜"
         f"可投資金額：NT$ {investable_capital:,.0f}"
@@ -1310,6 +1353,7 @@ else:
     if (
         saved_assets != current_assets
         or st.session_state.get("cached_risk_norm") != risk_norm
+        or st.session_state.get("cached_effective_risk_score") != effective_risk_score
         or st.session_state.get("cached_issuer_cap") != issuer_cap
     ):
         # 移除舊股票對應的拉桿狀態
@@ -1334,6 +1378,7 @@ else:
             st.session_state[f"slider_{ticker}"] = weight
 
         st.session_state.cached_risk_norm = risk_norm
+        st.session_state.cached_effective_risk_score = effective_risk_score
         st.session_state.cached_issuer_cap = issuer_cap
     col_sliders, col_chart = st.columns([1, 1])
 
