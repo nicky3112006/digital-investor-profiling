@@ -15,12 +15,19 @@ from demo_profiles import (
 from market_data import (
     DEFAULT_TEJ_ASSETS,
     TEJ_PRICE_DATASET,
-    compute_annualized_returns,
-    default_tej_dates,
     fetch_tej_prices,
     load_excel_prices,
     load_prices_csv,
     save_prices_csv,
+)
+from market_analysis import (
+    annualized_return_statistics,
+    buy_and_hold_backtest,
+    chronological_split,
+    equity_scenario_result,
+    historical_worst_window,
+    load_excel_market_data,
+    market_cap_reference_weights,
 )
 from portfolio_logic import (
     calculate_rebalance_plan,
@@ -122,8 +129,7 @@ def cached_tej_prices(_api_key, api_cache_id, start_date, end_date, asset_codes)
     )
 
 
-def load_and_compute_mpt():
-    global DATA_SOURCE_FILE, DATA_SOURCE_LABEL, DATA_SOURCE_WARNING
+def load_excel_analysis_data():
     import glob
 
     candidates = sorted(glob.glob("*理財機器人投資組合*.xlsx"))
@@ -133,138 +139,88 @@ def load_and_compute_mpt():
         raise FileNotFoundError("找不到必要的 Excel 利率/備援資料檔案。")
 
     file_path = candidates[0]
-    api_key = get_setting("TEJ_API_KEY")
-    default_start_date, end_date = default_tej_dates()
-    start_date = get_setting("TEJ_START_DATE", default_start_date)
-    try:
-        if not api_key:
-            raise ValueError("未設定 TEJ_API_KEY，改用 Excel 範例資料。")
-        configured_codes = get_setting("TEJ_ASSET_CODES")
-        asset_codes = DEFAULT_TEJ_ASSETS
-        if configured_codes:
-            parsed_codes = {}
-            for item in configured_codes.split(","):
-                name, separator, code = item.partition(":")
-                if not separator or not name.strip() or not code.strip():
-                    raise ValueError("TEJ_ASSET_CODES 格式應為「資產名稱:代碼,...」。")
-                parsed_codes[name.strip()] = code.strip()
-            asset_codes = parsed_codes
-        api_prices = cached_tej_prices(
-            api_key,
-            hashlib.sha256(
-                f"{api_key}:{TEJ_PRICE_DATASET}".encode("utf-8")
-            ).hexdigest(),
-            start_date,
-            end_date,
-            tuple(asset_codes.items()),
-        )
-        DATA_SOURCE_LABEL = "TEJ API"
-        DATA_SOURCE_WARNING = ""
-        try:
-            cache_path = save_prices_csv(
-                api_prices,
-                os.getenv("TEJ_CACHE_CSV", "data/tej_prices_cache.csv"),
-                asset_codes=asset_codes,
-            )
-            api_prices = load_prices_csv(cache_path)
-            DATA_SOURCE_LABEL += f"（CSV：{cache_path}）"
-        except (OSError, ValueError) as exc:
-            DATA_SOURCE_WARNING = (
-                f"TEJ API 資料已讀取，但 CSV 快取無法儲存或重新讀取："
-                f"{type(exc).__name__}: {exc}"
-            )
-    except Exception as exc:
-        api_prices = load_excel_prices(file_path)
-        DATA_SOURCE_LABEL = f"Excel 備援（{os.path.basename(file_path)}）"
-        reason = str(exc).replace(api_key, "[已隱藏]") if api_key else str(exc)
-        DATA_SOURCE_WARNING = (
-            f"TEJ API 無法使用，已回退原有 Excel。"
-            f"查詢期間：{start_date} 至 {end_date}；"
-            f"原因：{type(exc).__name__}: {reason}"
-        )
-
-    DATA_SOURCE_FILE = file_path
-    assets, mean_returns, cov_matrix, returns_df = compute_annualized_returns(api_prices)
-    if not np.isfinite(returns_df.to_numpy()).all():
-        raise ValueError("股票報酬資料含有無效數值，請檢查資料來源。")
-    return assets, mean_returns, cov_matrix, returns_df
-
-DATA_SOURCE_FILE = None
-DATA_SOURCE_LABEL = None
-DATA_SOURCE_WARNING = ""
-ASSETS, MEAN_RETURNS, COV_MATRIX, RETURNS_DF = load_and_compute_mpt()
-NUM_ASSETS = len(ASSETS)
+    return file_path
 
 
-@st.cache_data
-def load_market_inputs(return_dates):
-    """
-    從同資料夾 Excel 的「利率」工作表讀取無風險利率與市場風險溢酬。
-    無風險利率欄位以年百分比表示；市場風險溢酬欄位視為每日百分比，
-    先與資產報酬日期對齊，再以平均每日值 × 252 轉成年化報酬率。
-    """
-    import glob
-
-    patterns = ("*理財機器人投資組合*.xlsx", "*.xlsx")
-    candidates = []
-    for pattern in patterns:
-        for path in sorted(glob.glob(pattern)):
-            if path not in candidates and os.path.isfile(path):
-                candidates.append(path)
-
-    if not candidates:
-        raise FileNotFoundError(
-            "找不到 Excel 利率資料。請將含有「利率」工作表的 .xlsx 檔案放在 Python 程式同一資料夾。"
-        )
-
-    last_error = None
-    for file_path in candidates:
-        try:
-            rate_df = pd.read_excel(file_path, sheet_name="利率", engine="openpyxl")
-            required = {"年月日", "無風險利率", "市場風險溢酬"}
-            if not required.issubset(rate_df.columns):
-                raise ValueError(f"「利率」工作表缺少欄位：{required - set(rate_df.columns)}")
-
-            date_text = rate_df["年月日"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-            rate_df["年月日"] = pd.to_datetime(date_text, format="%Y%m%d", errors="coerce")
-            rate_df["無風險利率"] = pd.to_numeric(rate_df["無風險利率"], errors="coerce")
-            rate_df["市場風險溢酬"] = pd.to_numeric(rate_df["市場風險溢酬"], errors="coerce")
-            rate_df = rate_df.dropna(subset=["年月日", "無風險利率", "市場風險溢酬"])
-            rate_df = rate_df.drop_duplicates("年月日", keep="last").set_index("年月日").sort_index()
-
-            aligned = rate_df.reindex(pd.DatetimeIndex(return_dates)).dropna(
-                subset=["無風險利率", "市場風險溢酬"]
-            )
-            if len(aligned) < 30:
-                raise ValueError("Excel 利率資料與資產報酬資料的有效重疊日期不足 30 筆。")
-
-            # TEJ 欄位數值如 0.795、1.700，代表年化百分比；轉成小數。
-            risk_free_rate = float(aligned["無風險利率"].mean() / 100.0)
-            # 市場風險溢酬欄位為每日百分比；平均後乘 252 轉成年化小數。
-            market_risk_premium = float(aligned["市場風險溢酬"].mean() * TRADING_DAYS / 100.0)
-
-            if not np.isfinite(risk_free_rate) or not np.isfinite(market_risk_premium):
-                raise ValueError("無風險利率或市場風險溢酬計算結果不是有效數值。")
-            return risk_free_rate, market_risk_premium, file_path, len(aligned), aligned.index.min(), aligned.index.max()
-        except Exception as exc:
-            last_error = exc
-
-    raise ValueError(f"無法讀取 Excel 的「利率」工作表：{last_error}")
-
-
+DATA_SOURCE_LABEL = "Excel 歷史金融資料"
 try:
-    (RISK_FREE_RATE, MARKET_RISK_PREMIUM, RATE_SOURCE_FILE,
-     RATE_OBSERVATIONS, RATE_START_DATE, RATE_END_DATE) = load_market_inputs(
-         tuple(RETURNS_DF.index.strftime("%Y-%m-%d"))
-     )
-except Exception as exc:
-    st.error(f"無法載入無風險利率／市場風險溢酬：{exc}")
+    DATA_SOURCE_FILE = load_excel_analysis_data()
+    (
+        PRICES,
+        MARKET_VALUES,
+        ALL_REPORTED_RETURNS,
+        MARKET_RATES,
+        DATA_QUALITY,
+    ) = load_excel_market_data(DATA_SOURCE_FILE, DEFAULT_TEJ_ASSETS)
+    ASSET_TYPES = DATA_QUALITY["asset_types"]
+    DATA_SPLIT = chronological_split(PRICES, ALL_REPORTED_RETURNS, 0.70)
+    ASSETS = list(DEFAULT_TEJ_ASSETS)
+    RETURNS_DF = DATA_SPLIT["train_returns"]
+    MEAN_RETURNS, COV_MATRIX = annualized_return_statistics(RETURNS_DF)
+    NUM_ASSETS = len(ASSETS)
+    MARKET_WEIGHT_DATE = PRICES.index.min()
+    MARKET_WEIGHTS = market_cap_reference_weights(MARKET_VALUES, MARKET_WEIGHT_DATE)
+    TRAIN_RATES = MARKET_RATES.reindex(RETURNS_DF.index)
+    TEST_RATES = MARKET_RATES.reindex(DATA_SPLIT["test_returns"].index)
+    if TRAIN_RATES.isna().any().any():
+        raise ValueError("訓練期間缺少對齊的無風險利率或市場風險溢酬。")
+    if TEST_RATES["risk_free_rate_pct"].isna().any():
+        raise ValueError("測試期間缺少對齊的無風險利率，無法計算 Sharpe Ratio。")
+    RISK_FREE_RATE = float(TRAIN_RATES["risk_free_rate_pct"].mean() / 100.0)
+    MARKET_RISK_PREMIUM = float(
+        TRAIN_RATES["market_risk_premium_pct"].mean() * TRADING_DAYS / 100.0
+    )
+    TEST_RISK_FREE_DAILY = TEST_RATES["risk_free_rate_pct"] / 100.0 / TRADING_DAYS
+    RATE_SOURCE_FILE = DATA_SOURCE_FILE
+    RATE_OBSERVATIONS = len(TRAIN_RATES)
+    RATE_START_DATE = TRAIN_RATES.index.min()
+    RATE_END_DATE = TRAIN_RATES.index.max()
+    DATA_SOURCE_WARNING = ""
+except (FileNotFoundError, ValueError) as exc:
+    st.error(f"Excel 歷史資料無法載入或不完整：{exc}")
     st.stop()
 
-st.sidebar.caption(f"資產資料來源：{DATA_SOURCE_LABEL}")
-st.sidebar.caption(f"TEJ API 資料表：{TEJ_PRICE_DATASET}")
-st.sidebar.caption(f"利率資料：{os.path.basename(RATE_SOURCE_FILE)}")
-st.sidebar.caption(f"年化無風險利率：{RISK_FREE_RATE:.2%}｜年化市場風險溢酬：{MARKET_RISK_PREMIUM:.2%}")
+st.sidebar.caption(f"市場價格資料來源：{DATA_SOURCE_LABEL}")
+st.sidebar.caption(f"資料檔：{os.path.basename(DATA_SOURCE_FILE)}")
+st.sidebar.caption(f"訓練資料期間：{DATA_SPLIT['train_dates'][0]:%Y/%m/%d} 至 {DATA_SPLIT['train_dates'][1]:%Y/%m/%d}")
+st.sidebar.caption(f"樣本外測試期間：{DATA_SPLIT['test_dates'][0]:%Y/%m/%d} 至 {DATA_SPLIT['test_dates'][1]:%Y/%m/%d}")
+st.sidebar.caption(f"訓練集年化無風險利率：{RISK_FREE_RATE:.2%}｜市場風險溢酬：{MARKET_RISK_PREMIUM:.2%}")
+with st.expander("Excel 資料品質與範圍檢查", expanded=False):
+    st.write(
+        f"工作表：{', '.join(DATA_QUALITY['workbook_sheets'])}。"
+        f"資產類型：{', '.join(f'{name}：{kind}' for name, kind in ASSET_TYPES.items())}。"
+        "未發現 ETF 工作表。"
+    )
+    st.write(
+        f"共同交易日期 {DATA_QUALITY['common_date_count']} 筆；"
+        f"資產日期集合一致：{'是' if DATA_QUALITY['date_sets_identical'] else '否'}；"
+        f"利率日期與資產日期相同：{'是' if DATA_QUALITY['rate_dates_match_assets'] else '否'}。"
+    )
+    quality_frame = pd.DataFrame.from_dict(
+        DATA_QUALITY["asset_quality"], orient="index"
+    )
+    quality_frame["對齊價格缺失日期"] = pd.Series(
+        DATA_QUALITY["missing_aligned_prices"]
+    )
+    quality_frame["收盤日變動超過 20%"] = pd.Series(
+        DATA_QUALITY["daily_close_moves_over_20pct"]
+    )
+    st.dataframe(quality_frame, use_container_width=True)
+    st.caption(DATA_QUALITY["return_source"])
+    st.caption(
+        "各工作表報酬欄與收盤價計算報酬的最大差異："
+        f"{DATA_QUALITY['max_reported_vs_price_return_difference_pct_points']:.4f} "
+        "個百分點；回測/估參採 Excel 報酬率欄。"
+    )
+    st.warning(
+        f"{DATA_QUALITY['adjustment_status']} {DATA_QUALITY['lookahead_status']} "
+        "利率表提供無風險利率與市場風險溢酬，但沒有可辨識的獨立市場指數報酬序列。"
+    )
+    if DATA_QUALITY["max_reported_vs_price_return_difference_pct_points"] > 0.01:
+        st.warning(
+            "Excel「報酬率％」與由收盤價計算的日變動不完全一致；"
+            "可能涉及調整方式或欄位定義差異，需由資料提供者確認。"
+        )
 
 
 def port_perf(weights, mean_returns, cov_matrix):
@@ -365,6 +321,27 @@ def build_absolute_views(assets, selected_assets, view_returns, confidences, cov
     Q = np.asarray(q_values, dtype=float)
     Omega = np.diag(omega_values)
     return P, Q, Omega
+
+
+def append_relative_bl_view(P, Q, Omega, row, excess_return, confidence, cov_matrix, tau):
+    """Append a pairwise relative view and its confidence-scaled variance."""
+    row = np.asarray(row, dtype=float)
+    old_count = len(Q)
+    combined_p = np.zeros((old_count + 1, row.size), dtype=float)
+    combined_q = np.zeros(old_count + 1, dtype=float)
+    combined_omega = np.zeros((old_count + 1, old_count + 1), dtype=float)
+    if old_count:
+        combined_p[:old_count] = P
+        combined_q[:old_count] = Q
+        combined_omega[:old_count, :old_count] = Omega
+    combined_p[-1] = row
+    combined_q[-1] = float(excess_return)
+    view_variance = float(row @ np.asarray(cov_matrix) @ row.T)
+    combined_omega[-1, -1] = max(
+        ((1.0 - confidence) / confidence) * tau * view_variance,
+        1e-10,
+    )
+    return combined_p, combined_q, combined_omega
 
 
 def calculate_black_litterman(pi, cov_matrix, P, Q, Omega, tau=0.05):
@@ -860,10 +837,29 @@ else:
     )
 
     st.info(
-        "市場基準使用本次 DEMO 樣本資產等權重，並非台灣市場真實市值權重；"
-        "無風險利率與市場風險溢酬沿用 Excel「利率」工作表，與資產交易日對齊。"
+        "Black–Litterman 基準是 Excel 六檔上市個股構成的市值加權 DEMO 參考組合，"
+        "不是台灣全市場權重。個股市值以訓練期起始日計算；本工作簿沒有 ETF，"
+        "也不將公司市值與基金規模混合。訓練期之後資料不參與基準設定。"
     )
-    market_weights = np.ones(NUM_ASSETS, dtype=float) / NUM_ASSETS
+    market_weights = MARKET_WEIGHTS
+    with st.expander("檢視 DEMO 基準權重、市值來源與基準日期"):
+        st.caption(
+            f"市值資料來源：Excel「{DATA_SOURCE_FILE}」各資產工作表的「市值(百萬元)」欄；"
+            f"基準日期：{MARKET_WEIGHT_DATE:%Y-%m-%d}。"
+        )
+        st.dataframe(
+            pd.DataFrame({
+                "資產": ASSETS,
+                "資產種類": [ASSET_TYPES[asset] for asset in ASSETS],
+                "基準日市值（百萬元）": MARKET_VALUES.loc[MARKET_WEIGHT_DATE].to_numpy(),
+                "六檔個股 DEMO 權重": market_weights,
+            }).style.format({
+                "基準日市值（百萬元）": "{:,.0f}",
+                "六檔個股 DEMO 權重": "{:.2%}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
 
     try:
         pi, bl_delta, market_port_return, market_port_variance, raw_delta = calculate_market_prior(
@@ -872,16 +868,14 @@ else:
         )
     except Exception as exc:
         st.error(f"市場均衡報酬計算失敗：{exc}")
-        pi = MEAN_RETURNS.copy()
-        bl_delta = 2.5
-        market_port_return = float(market_weights @ MEAN_RETURNS)
-        market_port_variance = float(market_weights @ COV_MATRIX @ market_weights)
-        raw_delta = np.nan
+        st.stop()
 
     st.markdown("#### ② 你對各標的未來一年的表現有什麼看法？")
     st.caption(
         "選擇「看好／中立／看壞」及信心程度即可。此 DEMO 將看法轉成相對市場均衡報酬 ±3 個百分點；"
-        "信心低／中／高分別對應 30%／60%／85%。這些都是教學假設，不是預測或投資建議。"
+        "信心低／中／高分別對應 30%／60%／85%。也可設定一個兩資產相對觀點。"
+        "絕對 Q 為先驗報酬加減 3 個百分點；相對 Q 為年化超額報酬 ±3 個百分點。"
+        "Omega 使用 τ·PΣPᵀ·(1-c)/c。所有量化幅度均為教學假設，不是預測或投資建議。"
     )
     sentiment_options = ["沒有看法", "看好", "中立", "看壞"]
     confidence_options = ["低", "中", "高"]
@@ -918,6 +912,55 @@ else:
         ASSETS, selected_view_assets, user_view_returns, user_confidences,
         COV_MATRIX, tau=BL_TAU
     )
+    view_labels = [f"{asset} 絕對觀點" for asset in selected_view_assets]
+    relative_view_row = None
+    relative_view_q = None
+    with st.expander("新增一項兩資產相對觀點（選填）"):
+        add_relative_view = st.checkbox(
+            "我認為一項資產會優於／落後另一項資產",
+            key="bl_enable_relative_view",
+        )
+        if add_relative_view:
+            relative_columns = st.columns(3)
+            outperforming_asset = relative_columns[0].selectbox(
+                "比較資產",
+                ASSETS,
+                key="bl_relative_asset",
+            )
+            comparator_options = [asset for asset in ASSETS if asset != outperforming_asset]
+            compared_asset = relative_columns[1].selectbox(
+                "相對標的",
+                comparator_options,
+                key="bl_relative_comparator",
+            )
+            relative_direction = relative_columns[2].selectbox(
+                "相對看法",
+                ["優於", "落後"],
+                key="bl_relative_direction",
+            )
+            relative_confidence_label = st.selectbox(
+                "相對觀點信心",
+                confidence_options,
+                index=1,
+                key="bl_relative_confidence",
+            )
+            relative_row = np.zeros(NUM_ASSETS, dtype=float)
+            relative_sign = 1.0 if relative_direction == "優於" else -1.0
+            relative_row[ASSETS.index(outperforming_asset)] = relative_sign
+            relative_row[ASSETS.index(compared_asset)] = -relative_sign
+            relative_q = relative_sign * 0.03
+            relative_view_row = relative_row
+            relative_view_q = relative_q
+            relative_confidence = confidence_map[relative_confidence_label]
+            P, Q, Omega = append_relative_bl_view(
+                P, Q, Omega, relative_row, relative_q,
+                relative_confidence, COV_MATRIX, BL_TAU,
+            )
+            view_labels.append(
+                f"{outperforming_asset} {relative_direction} {compared_asset}"
+            )
+    if not view_labels:
+        st.info("目前沒有設定投資觀點，BL 後驗報酬將等於市場均衡報酬。")
     mu_bl = calculate_black_litterman(pi, COV_MATRIX, P, Q, Omega, tau=BL_TAU)
 
     # MVO 與 BL 使用相同的風險分數、共變異數矩陣、權重限制及最佳化方法。
@@ -956,14 +999,14 @@ else:
             }),
             use_container_width=True, hide_index=True
         )
-        if len(selected_view_assets) > 0:
+        if len(view_labels) > 0:
             st.markdown("**投資觀點矩陣 P、觀點報酬 Q 與不確定性矩陣 Ω**")
             st.write("P：")
-            st.dataframe(pd.DataFrame(P, columns=ASSETS, index=selected_view_assets), use_container_width=True)
+            st.dataframe(pd.DataFrame(P, columns=ASSETS, index=view_labels), use_container_width=True)
             st.write("Q（年化報酬）：")
-            st.dataframe(pd.DataFrame({"資產": selected_view_assets, "Q (%)": Q * 100}), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame({"觀點": view_labels, "Q (%)": Q * 100}), use_container_width=True, hide_index=True)
             st.write("Ω（觀點不確定性）：")
-            st.dataframe(pd.DataFrame(Omega, index=selected_view_assets, columns=selected_view_assets).style.format("{:.6f}"), use_container_width=True)
+            st.dataframe(pd.DataFrame(Omega, index=view_labels, columns=view_labels).style.format("{:.6f}"), use_container_width=True)
 
     # 成果橫幅
     st.markdown(f"""
@@ -1289,17 +1332,301 @@ else:
         )
         st.plotly_chart(fig_returns_compare, use_container_width=True)
 
+    st.markdown("#### MPT 與 Black-Litterman 樣本外績效比較")
+    st.caption(
+        f"訓練期：{DATA_SPLIT['train_dates'][0]:%Y/%m/%d} 至 "
+        f"{DATA_SPLIT['train_dates'][1]:%Y/%m/%d}；測試期："
+        f"{DATA_SPLIT['test_dates'][0]:%Y/%m/%d} 至 "
+        f"{DATA_SPLIT['test_dates'][1]:%Y/%m/%d}。"
+        "權重只用訓練資料求解；測試期間採買入持有，權重隨市場價格自然漂移，"
+        "不以測試報酬重新最佳化。進場交易成本以相對 DEMO 市值基準的單邊換手率估計。"
+    )
+    transaction_cost_bps = st.number_input(
+        "樣本外回測估計單邊交易成本（基點）",
+        min_value=0.0,
+        max_value=500.0,
+        value=10.0,
+        step=1.0,
+        key="oos_transaction_cost_bps",
+    )
+    test_returns = DATA_SPLIT["test_returns"]
+    backtest_weights = {
+        "MPT 最適投資組合": opt_weights,
+        "Black-Litterman 最適投資組合": bl_weights,
+        "市值加權 DEMO 基準": market_weights,
+    }
+    backtest_results = {}
+    backtest_metrics_rows = []
+    backtest_weight_rows = []
+    nav_chart = go.Figure()
+    for label, weights in backtest_weights.items():
+        metrics, nav, ending_weights = buy_and_hold_backtest(
+            test_returns,
+            weights,
+            risk_free_daily=TEST_RISK_FREE_DAILY,
+            reference_weights=market_weights,
+            transaction_cost_bps=transaction_cost_bps,
+        )
+        backtest_results[label] = {
+            "metrics": metrics,
+            "nav": nav,
+            "weights": np.asarray(weights),
+            "ending_weights": ending_weights,
+        }
+        backtest_metrics_rows.append({
+            "投資組合": label,
+            "累積報酬率": metrics["累積報酬率"],
+            "年化報酬率": metrics["年化報酬率"],
+            "年化波動率": metrics["年化波動率"],
+            "Sharpe Ratio": metrics["Sharpe Ratio"],
+            "最大回撤": metrics["最大回撤"],
+            "單邊換手率": metrics["單邊換手率"],
+            "進場成本": metrics["估計進場成本"],
+        })
+        nav_chart.add_trace(go.Scatter(
+            x=nav.index, y=nav.values, mode="lines", name=label
+        ))
+        for index, asset in enumerate(ASSETS):
+            backtest_weight_rows.append({
+                "投資組合": label,
+                "資產": asset,
+                "期初訓練權重": float(weights[index]),
+                "測試期末漂移權重": float(ending_weights[index]),
+            })
+    st.dataframe(
+        pd.DataFrame(backtest_metrics_rows).style.format({
+            "累積報酬率": "{:.2%}",
+            "年化報酬率": "{:.2%}",
+            "年化波動率": "{:.2%}",
+            "Sharpe Ratio": "{:.3f}",
+            "最大回撤": "{:.2%}",
+            "單邊換手率": "{:.2%}",
+            "進場成本": "{:.3%}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+    nav_chart.update_layout(
+        title="樣本外買入持有淨值（起始值 1.0，已扣估計進場成本）",
+        xaxis_title="日期",
+        yaxis_title="淨值",
+        template="plotly_white",
+        hovermode="x unified",
+    )
+    st.plotly_chart(nav_chart, use_container_width=True)
+    with st.expander("檢視樣本外投資組合權重"):
+        st.dataframe(
+            pd.DataFrame(backtest_weight_rows).style.format({
+                "期初訓練權重": "{:.2%}",
+                "測試期末漂移權重": "{:.2%}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.markdown("#### 三個模擬人物：模型計算與樣本外比較")
+    st.caption(
+        "所有人物使用相同 Excel 訓練/測試期間、六檔市值 DEMO 基準與現有 CVXPY 求解器；"
+        "下表人物 BL 欄採無額外觀點的市場先驗，當前選取人物另使用上方輸入的 BL 觀點。"
+    )
+    horizon_caps = {
+        "1 年內": 20.0,
+        "1–3 年": 40.0,
+        "3–5 年": 60.0,
+        "5–10 年": 80.0,
+        "10 年以上": 100.0,
+    }
+    persona_rows = []
+    persona_weight_rows = []
+    for persona_id, persona in PRESET_PROFILES.items():
+        persona_assessment = score_assessment(get_preset_answers(persona_id))
+        persona_score = min(
+            persona_assessment["risk_norm"],
+            persona_assessment["fin_norm"],
+            horizon_caps[persona["investment_horizon"]],
+            float(persona["risk_willingness"]),
+        )
+        persona_mpt_weights, _, _ = optimize_portfolio_with_returns(
+            MEAN_RETURNS,
+            persona_score,
+            COV_MATRIX,
+            max_asset_weight=issuer_cap,
+            reference_weights=market_weights,
+            turnover_budget=2.0,
+        )
+        persona_bl_weights, _, _ = optimize_portfolio_with_returns(
+            pi,
+            persona_score,
+            COV_MATRIX,
+            max_asset_weight=issuer_cap,
+            reference_weights=market_weights,
+            turnover_budget=2.0,
+        )
+        for model_name, weights in (
+            ("MPT", persona_mpt_weights),
+            ("Black-Litterman（無額外觀點）", persona_bl_weights),
+        ):
+            metrics, _, _ = buy_and_hold_backtest(
+                test_returns,
+                weights,
+                risk_free_daily=TEST_RISK_FREE_DAILY,
+                reference_weights=market_weights,
+                transaction_cost_bps=transaction_cost_bps,
+            )
+            row = {
+                "模擬人物": persona["name"],
+                "模型": model_name,
+                "有效適合度分數": persona_score,
+                "樣本外累積報酬": metrics["累積報酬率"],
+                "樣本外年化波動": metrics["年化波動率"],
+                "樣本外 Sharpe": metrics["Sharpe Ratio"],
+                "樣本外最大回撤": metrics["最大回撤"],
+            }
+            row.update({
+                f"{asset} 權重": float(weights[index])
+                for index, asset in enumerate(ASSETS)
+            })
+            persona_rows.append(row)
+            persona_weight_rows.append((persona_id, model_name, weights))
+    st.dataframe(
+        pd.DataFrame(persona_rows).style.format({
+            "有效適合度分數": "{:.1f}",
+            "樣本外累積報酬": "{:.2%}",
+            "樣本外年化波動": "{:.2%}",
+            "樣本外 Sharpe": "{:.3f}",
+            "樣本外最大回撤": "{:.2%}",
+            **{f"{asset} 權重": "{:.2%}" for asset in ASSETS},
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.markdown("#### 壓力測試（歷史窗口與明確標示的假設情境）")
+    st.caption(
+        "歷史壓力窗口只從訓練期 Excel 報酬中尋找最差連續 20 個交易日；"
+        "情境測試為假設而非預測。六檔皆是個股，因此 -10%/-20%/-30% "
+        "是同幅度股票市場代理衝擊，不能代表各公司或產業的真實風險差異。"
+    )
+    stress_weights = {
+        "MPT（目前人物）": opt_weights,
+        "Black-Litterman（目前人物）": bl_weights,
+        "市值加權 DEMO 基準": market_weights,
+    }
+    for persona_id, model_name, weights in persona_weight_rows:
+        stress_weights[
+            f"{PRESET_PROFILES[persona_id]['name']} {model_name}"
+        ] = weights
+    scenario_rows = []
+    contribution_rows = []
+    for shock_pct in (-0.10, -0.20, -0.30):
+        shock_vector = np.full(NUM_ASSETS, shock_pct, dtype=float)
+        for label, weights in stress_weights.items():
+            pnl, post_weights, contributions = equity_scenario_result(
+                weights, shock_vector
+            )
+            scenario_rows.append({
+                "情境": f"假設所有個股下跌 {abs(shock_pct):.0%}",
+                "投資組合": label,
+                "投資組合損益": pnl,
+                "衝擊後最大資產權重": float(post_weights.max()),
+            })
+            for index, asset in enumerate(ASSETS):
+                contribution_rows.append({
+                    "情境": f"假設所有個股下跌 {abs(shock_pct):.0%}",
+                    "投資組合": label,
+                    "資產": asset,
+                    "損失貢獻": float(contributions[index]),
+                    "衝擊後權重": float(post_weights[index]),
+                })
+
+    volatility_shocks = -2.0 * np.sqrt(np.diag(COV_MATRIX) / TRADING_DAYS)
+    for label, weights in stress_weights.items():
+        pnl, post_weights, contributions = equity_scenario_result(
+            weights, volatility_shocks
+        )
+        scenario_rows.append({
+            "情境": "假設波動率升至訓練期 2 倍後，單日各資產下跌 1 個壓力標準差",
+            "投資組合": label,
+            "投資組合損益": pnl,
+            "衝擊後最大資產權重": float(post_weights.max()),
+        })
+        for index, asset in enumerate(ASSETS):
+            contribution_rows.append({
+                "情境": "假設波動率升至訓練期 2 倍後，單日各資產下跌 1 個壓力標準差",
+                "投資組合": label,
+                "資產": asset,
+                "損失貢獻": float(contributions[index]),
+                "衝擊後權重": float(post_weights[index]),
+            })
+    st.dataframe(
+        pd.DataFrame(scenario_rows).style.format({
+            "投資組合損益": "{:.2%}",
+            "衝擊後最大資產權重": "{:.2%}",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+    with st.expander("檢視情境下各標的損失貢獻與衝擊後配置"):
+        st.dataframe(
+            pd.DataFrame(contribution_rows).style.format({
+                "損失貢獻": "{:.2%}",
+                "衝擊後權重": "{:.2%}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
+    historical_stress_rows = []
+    historical_contributions = []
+    for label, weights in stress_weights.items():
+        worst = historical_worst_window(RETURNS_DF, weights, window=20)
+        historical_stress_rows.append({
+            "投資組合": label,
+            "訓練期最差 20 日窗口": (
+                f"{worst['start']:%Y/%m/%d} 至 {worst['end']:%Y/%m/%d}"
+            ),
+            "窗口報酬": worst["cumulative_return"],
+        })
+        for index, asset in enumerate(ASSETS):
+            historical_contributions.append({
+                "投資組合": label,
+                "最差 20 日窗口": f"{worst['start']:%Y/%m/%d} 至 {worst['end']:%Y/%m/%d}",
+                "資產": asset,
+                "估計損益貢獻": float(weights[index] * worst["asset_returns"][index]),
+            })
+    st.dataframe(
+        pd.DataFrame(historical_stress_rows).style.format({"窗口報酬": "{:.2%}"}),
+        use_container_width=True,
+        hide_index=True,
+    )
+    with st.expander("歷史壓力窗口的標的損益貢獻"):
+        st.dataframe(
+            pd.DataFrame(historical_contributions).style.format({
+                "估計損益貢獻": "{:.2%}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
+    st.warning(
+        "Excel 未提供債券、利率存續期間、產業因子曝險或獨立市場指數回報，"
+        "因此不計算利率衝擊損益，也無法聲稱六檔股票構成完整市場基準。"
+    )
+
     st.markdown("#### 信心水準敏感度分析")
-    st.caption("固定目前投資觀點 Q 與市場權重，將所有觀點的信心水準統一調整為 30%、60%、90%，觀察 BL 權重如何變化。")
+    st.caption("固定目前投資觀點 Q 與 DEMO 市值基準，將所有觀點的信心水準統一調整為 30%、60%、90%，觀察 BL 權重如何變化。")
     sensitivity_rows = []
     sensitivity_confidences = [0.30, 0.60, 0.90]
-    if selected_view_assets:
+    if view_labels:
         for conf_level in sensitivity_confidences:
             sensitivity_map = {asset: conf_level for asset in selected_view_assets}
             P_s, Q_s, O_s = build_absolute_views(
                 ASSETS, selected_view_assets, user_view_returns,
                 sensitivity_map, COV_MATRIX, tau=BL_TAU
             )
+            if relative_view_row is not None:
+                P_s, Q_s, O_s = append_relative_bl_view(
+                    P_s, Q_s, O_s, relative_view_row, relative_view_q,
+                    conf_level, COV_MATRIX, BL_TAU,
+                )
             mu_s = calculate_black_litterman(pi, COV_MATRIX, P_s, Q_s, O_s, tau=BL_TAU)
             w_s, r_s, v_s = optimize_portfolio_with_returns(
                 mu_s,
