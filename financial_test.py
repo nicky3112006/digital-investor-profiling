@@ -7,8 +7,10 @@ import pandas as pd
 import scipy.optimize as sco
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 from market_data import (
     DEFAULT_TEJ_ASSETS,
+    TEJ_PRICE_DATASET,
     compute_annualized_returns,
     default_tej_dates,
     fetch_tej_prices,
@@ -94,6 +96,18 @@ st.markdown("""
 TRADING_DAYS = 252
 MODEL_VERSION = "1.2.0"
 
+
+def get_setting(name, default=""):
+    """Read deployment settings from environment variables or Streamlit Secrets."""
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    try:
+        return str(st.secrets.get(name, default)).strip()
+    except StreamlitSecretNotFoundError:
+        return default
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def cached_tej_prices(_api_key, api_cache_id, start_date, end_date, asset_codes):
     return fetch_tej_prices(
@@ -115,12 +129,13 @@ def load_and_compute_mpt():
         raise FileNotFoundError("找不到必要的 Excel 利率/備援資料檔案。")
 
     file_path = candidates[0]
-    api_key = os.getenv("TEJ_API_KEY", "").strip()
-    start_date, end_date = default_tej_dates()
+    api_key = get_setting("TEJ_API_KEY")
+    default_start_date, end_date = default_tej_dates()
+    start_date = get_setting("TEJ_START_DATE", default_start_date)
     try:
         if not api_key:
             raise ValueError("未設定 TEJ_API_KEY，改用 Excel 範例資料。")
-        configured_codes = os.getenv("TEJ_ASSET_CODES", "").strip()
+        configured_codes = get_setting("TEJ_ASSET_CODES")
         asset_codes = DEFAULT_TEJ_ASSETS
         if configured_codes:
             parsed_codes = {}
@@ -132,7 +147,9 @@ def load_and_compute_mpt():
             asset_codes = parsed_codes
         api_prices = cached_tej_prices(
             api_key,
-            hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+            hashlib.sha256(
+                f"{api_key}:{TEJ_PRICE_DATASET}".encode("utf-8")
+            ).hexdigest(),
             start_date,
             end_date,
             tuple(asset_codes.items()),
@@ -157,7 +174,9 @@ def load_and_compute_mpt():
         DATA_SOURCE_LABEL = f"Excel 備援（{os.path.basename(file_path)}）"
         reason = str(exc).replace(api_key, "[已隱藏]") if api_key else str(exc)
         DATA_SOURCE_WARNING = (
-            f"TEJ API 無法使用，已回退原有 Excel。原因：{type(exc).__name__}: {reason}"
+            f"TEJ API 無法使用，已回退原有 Excel。"
+            f"查詢期間：{start_date} 至 {end_date}；"
+            f"原因：{type(exc).__name__}: {reason}"
         )
 
     DATA_SOURCE_FILE = file_path
@@ -239,6 +258,7 @@ except Exception as exc:
     st.stop()
 
 st.sidebar.caption(f"資產資料來源：{DATA_SOURCE_LABEL}")
+st.sidebar.caption(f"TEJ API 資料表：{TEJ_PRICE_DATASET}")
 st.sidebar.caption(f"利率資料：{os.path.basename(RATE_SOURCE_FILE)}")
 st.sidebar.caption(f"年化無風險利率：{RISK_FREE_RATE:.2%}｜年化市場風險溢酬：{MARKET_RISK_PREMIUM:.2%}")
 

@@ -10,13 +10,19 @@
 ### TEJ API 設定
 
 1. 安裝 `requirements.txt` 中的套件。
-2. 將 API 金鑰設為環境變數 `TEJ_API_KEY`，不要寫入程式、提交到 Git 或貼在聊天訊息中。
+2. 將 API 金鑰設為 Streamlit Secrets 最上層的 `TEJ_API_KEY`，或設為環境變數 `TEJ_API_KEY`；不要寫入程式、提交到 Git 或貼在聊天訊息中。
 3. 預設會查詢台灣上市資產代碼：鈊象 3293、大立光 3008、國泰金 2882、富邦金 2881、聯發科 2454、台積電 2330，日期從 2019-01-01 到執行日。
-4. 若試用帳號可查詢的資產不同，可用 `TEJ_ASSET_CODES` 覆寫，格式為 `名稱:代碼,名稱:代碼`。TEJ 價格資料會快取 1 小時並存入 `data/tej_prices_cache.csv`；CSV 包含日期、資產名稱、代碼、收盤價及日報酬，可用 `TEJ_CACHE_CSV` 指定其他路徑。
+4. 預設查詢期間為 2019-01-01 至執行日；若試用帳號的資料期間較短，可用 `TEJ_START_DATE`（環境變數或 Streamlit Secrets 最上層設定）調整起始日。若試用帳號可查詢的資產不同，可用 `TEJ_ASSET_CODES` 覆寫，格式為 `名稱:代碼,名稱:代碼`。TEJ 價格資料會快取 1 小時並存入 `data/tej_prices_cache.csv`；CSV 包含日期、資產名稱、代碼、收盤價及日報酬，可用 `TEJ_CACHE_CSV` 指定其他路徑。
 
-無論價格資料來自何處，無風險利率與市場風險溢酬仍從原 Excel 的「利率」工作表讀取並依日期對齊。API 價格查詢使用 TEJ Python API `TWN/APRCD` 的 `mdate` 與 `close_d` 欄位。TEJ 試用帳號若沒有這個資料集或欄位權限，程式會顯示回退原因並使用 Excel。
+無論價格資料來自何處，無風險利率與市場風險溢酬仍從原 Excel 的「利率」工作表讀取並依日期對齊。API 價格查詢預設使用 TEJ Python API `TRAIL/TAPRCD` 的 `mdate` 與 `close_d` 欄位，並逐檔檢查歷史資料；若某檔無權限、無資料或有效價格不足，程式會顯示標的與原因並使用 Excel 備援。
 
-啟動範例：macOS/Linux 使用 `export TEJ_API_KEY="你的金鑰"` 後執行 `streamlit run financial_test.py`；PowerShell 使用 `$env:TEJ_API_KEY="你的金鑰"` 後執行相同的 Streamlit 命令。請只在自己的本機終端機設定金鑰。
+Streamlit Secrets 範例（`.streamlit/secrets.toml`，或部署平台的 Secrets 設定）：
+
+```toml
+TEJ_API_KEY = "請填入自己的金鑰"
+```
+
+啟動範例：macOS/Linux 使用 `export TEJ_API_KEY="你的金鑰"` 後執行 `streamlit run financial_test.py`；PowerShell 使用 `$env:TEJ_API_KEY="你的金鑰"` 後執行相同的 Streamlit 命令。請只在自己的本機終端機或 Streamlit Secrets 設定金鑰。
 
 | 規格能力 | 目前狀態 |
 | --- | --- |

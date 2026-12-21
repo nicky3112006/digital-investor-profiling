@@ -13,6 +13,8 @@ DEFAULT_TEJ_ASSETS = {
     "聯發科": "2454",
     "台積電": "2330",
 }
+TEJ_PRICE_DATASET = "TRAIL/TAPRCD"
+MIN_TEJ_PRICE_OBSERVATIONS = 3
 
 
 def fetch_tej_prices(
@@ -38,7 +40,7 @@ def fetch_tej_prices(
     for asset, code in asset_codes.items():
         try:
             frame = api_client.get(
-                "TWN/APRCD",
+                TEJ_PRICE_DATASET,
                 paginate=True,
                 coid=code,
                 mdate={"gte": start_date, "lte": end_date},
@@ -57,6 +59,11 @@ def fetch_tej_prices(
             series = series.dropna(subset=["date", "price"])
             series = series[series["price"] > 0]
             series = series.drop_duplicates("date", keep="last")
+            if len(series) < MIN_TEJ_PRICE_OBSERVATIONS:
+                raise ValueError(
+                    f"有效價格資料不足：{len(series)} 筆"
+                    f"（至少需要 {MIN_TEJ_PRICE_OBSERVATIONS} 筆）"
+                )
             prices[asset] = series.set_index("date")["price"].sort_index()
         except Exception as exc:
             errors.append(f"{asset} ({code}): {type(exc).__name__}: {exc}")
@@ -65,8 +72,16 @@ def fetch_tej_prices(
         raise RuntimeError("TEJ 價格資料不完整；" + "；".join(errors))
     result = pd.concat(prices, axis=1).sort_index()
     result.columns = list(prices)
-    if result.dropna(how="all").empty or result.notna().sum().min() < 3:
-        raise ValueError("TEJ API 有效價格資料不足，至少需要每項資產 3 筆。")
+    common_dates = result.dropna(how="any")
+    if len(common_dates) < MIN_TEJ_PRICE_OBSERVATIONS:
+        detail = "；".join(
+            f"{asset} ({asset_codes[asset]}): {result[asset].notna().sum()} 筆有效資料"
+            for asset in result.columns
+        )
+        raise RuntimeError(
+            "TEJ 價格資料不完整；所有資產共同交易日不足 "
+            f"{MIN_TEJ_PRICE_OBSERVATIONS} 筆（目前 {len(common_dates)} 筆）。{detail}"
+        )
     return result
 
 
