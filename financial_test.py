@@ -1424,83 +1424,6 @@ else:
             hide_index=True,
         )
 
-    st.markdown("#### 三個模擬人物：模型計算與樣本外比較")
-    st.caption(
-        "所有人物使用相同 Excel 訓練/測試期間、六檔市值 DEMO 基準與現有 CVXPY 求解器；"
-        "下表人物 BL 欄採無額外觀點的市場先驗，當前選取人物另使用上方輸入的 BL 觀點。"
-    )
-    horizon_caps = {
-        "1 年內": 20.0,
-        "1–3 年": 40.0,
-        "3–5 年": 60.0,
-        "5–10 年": 80.0,
-        "10 年以上": 100.0,
-    }
-    persona_rows = []
-    persona_weight_rows = []
-    for persona_id, persona in PRESET_PROFILES.items():
-        persona_assessment = score_assessment(get_preset_answers(persona_id))
-        persona_score = min(
-            persona_assessment["risk_norm"],
-            persona_assessment["fin_norm"],
-            horizon_caps[persona["investment_horizon"]],
-            float(persona["risk_willingness"]),
-        )
-        persona_mpt_weights, _, _ = optimize_portfolio_with_returns(
-            MEAN_RETURNS,
-            persona_score,
-            COV_MATRIX,
-            max_asset_weight=issuer_cap,
-            reference_weights=market_weights,
-            turnover_budget=2.0,
-        )
-        persona_bl_weights, _, _ = optimize_portfolio_with_returns(
-            pi,
-            persona_score,
-            COV_MATRIX,
-            max_asset_weight=issuer_cap,
-            reference_weights=market_weights,
-            turnover_budget=2.0,
-        )
-        for model_name, weights in (
-            ("MPT", persona_mpt_weights),
-            ("Black-Litterman（無額外觀點）", persona_bl_weights),
-        ):
-            metrics, _, _ = buy_and_hold_backtest(
-                test_returns,
-                weights,
-                risk_free_daily=TEST_RISK_FREE_DAILY,
-                reference_weights=market_weights,
-                transaction_cost_bps=transaction_cost_bps,
-            )
-            row = {
-                "模擬人物": persona["name"],
-                "模型": model_name,
-                "有效適合度分數": persona_score,
-                "樣本外累積報酬": metrics["累積報酬率"],
-                "樣本外年化波動": metrics["年化波動率"],
-                "樣本外 Sharpe": metrics["Sharpe Ratio"],
-                "樣本外最大回撤": metrics["最大回撤"],
-            }
-            row.update({
-                f"{asset} 權重": float(weights[index])
-                for index, asset in enumerate(ASSETS)
-            })
-            persona_rows.append(row)
-            persona_weight_rows.append((persona_id, model_name, weights))
-    st.dataframe(
-        pd.DataFrame(persona_rows).style.format({
-            "有效適合度分數": "{:.1f}",
-            "樣本外累積報酬": "{:.2%}",
-            "樣本外年化波動": "{:.2%}",
-            "樣本外 Sharpe": "{:.3f}",
-            "樣本外最大回撤": "{:.2%}",
-            **{f"{asset} 權重": "{:.2%}" for asset in ASSETS},
-        }),
-        use_container_width=True,
-        hide_index=True,
-    )
-
     st.markdown("#### 壓力測試（歷史窗口與明確標示的假設情境）")
     st.caption(
         "歷史壓力窗口只從訓練期 Excel 報酬中尋找最差連續 20 個交易日；"
@@ -1512,10 +1435,6 @@ else:
         "Black-Litterman（目前人物）": bl_weights,
         "市值加權 DEMO 基準": market_weights,
     }
-    for persona_id, model_name, weights in persona_weight_rows:
-        stress_weights[
-            f"{PRESET_PROFILES[persona_id]['name']} {model_name}"
-        ] = weights
     scenario_rows = []
     contribution_rows = []
     for shock_pct in (-0.10, -0.20, -0.30):
@@ -1664,6 +1583,45 @@ else:
     st.caption(
         f"依前述流動性預留計算，可投資本金為 NT$ {total_capital:,.0f}；"
         "現金預留未納入風險資產權重。"
+    )
+    demo_planned_investment = (
+        float(profile["planned_investment"])
+        if st.session_state.selected_profile
+        else float(planned_investment)
+    )
+    demo_reserve_amount = float(liquidity_reserve)
+    allocation_metric_cols = st.columns(3)
+    allocation_metric_cols[0].metric(
+        "預計投資金額",
+        f"NT$ {demo_planned_investment:,.0f}",
+    )
+    allocation_metric_cols[1].metric(
+        "緊急預備金",
+        f"NT$ {demo_reserve_amount:,.0f}",
+    )
+    allocation_metric_cols[2].metric(
+        "可投資金額",
+        f"NT$ {total_capital:,.0f}",
+    )
+    allocation_preview_rows = []
+    for index, ticker in enumerate(ASSETS):
+        weight = float(opt_weights[index])
+        allocation_preview_rows.append({
+            "資產": ticker,
+            "MPT 建議權重": f"{weight:.2%}",
+            "預估金額 (TWD)": f"NT$ {int(round(total_capital * weight)):,.0f}",
+        })
+    mpt_unallocated_weight = max(0.0, 1.0 - float(opt_weights.sum()))
+    if mpt_unallocated_weight > 1e-12:
+        allocation_preview_rows.append({
+            "資產": "現金（未配置）",
+            "MPT 建議權重": f"{mpt_unallocated_weight:.2%}",
+            "預估金額 (TWD)": f"NT$ {int(round(total_capital * mpt_unallocated_weight)):,.0f}",
+        })
+    st.dataframe(
+        pd.DataFrame(allocation_preview_rows),
+        use_container_width=True,
+        hide_index=True,
     )
 
    # =====================================================
