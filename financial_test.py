@@ -269,7 +269,7 @@ def get_efficient_frontier(points=35):
             rets.append(t_ret)
     return vols, rets
 
-# 作業四：Black-Litterman 模型函數
+# Black-Litterman 模型函數
 # =========================================================
 def calculate_market_prior(mean_returns, cov_matrix, market_weights,
                            market_risk_premium, risk_free_rate=RISK_FREE_RATE):
@@ -823,10 +823,10 @@ else:
         st.stop()
 
     # =====================================================
-    # 作業四：Black-Litterman 個人化投資觀點設定
+    # Black-Litterman 個人化投資觀點設定
     # =====================================================
     st.markdown("---")
-    st.header("🧭 作業四：Black–Litterman 個人化投資觀點")
+    st.header("🧭 Black–Litterman 個人化投資觀點")
     st.caption("投資人只需選擇看法與信心程度；系統會將教學用假設轉換為 Black–Litterman 觀點。")
 
     BL_TAU = 0.05
